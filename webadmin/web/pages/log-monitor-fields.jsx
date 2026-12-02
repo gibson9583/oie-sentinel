@@ -101,13 +101,17 @@ export function buildLogConfig(cfg) {
     return out;
 }
 
+/** The id that ties a field's label to its control, so the control has an accessible name.
+    The prefix is per editor instance (React's useId), so two editors never share an id. */
+export const fieldId = (prefix, label) => `${prefix}-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/-$/, '')}`;
+
 /** A select that keeps an unknown stored value visible as "(unknown)". */
-function Choice({ label, value, options, onChange, hint, wide }) {
+function Choice({ idp, label, value, options, onChange, hint, wide }) {
     const known = options.some((o) => o.value === value);
     return (
         <div className={wide ? 'field span-2' : 'field'}>
-            <label>{label}</label>
-            <select value={value} onChange={(e) => onChange(e.target.value)}>
+            <label htmlFor={fieldId(idp, label)}>{label}</label>
+            <select id={fieldId(idp, label)} value={value} onChange={(e) => onChange(e.target.value)}>
                 {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
                 {known ? null : <option value={value}>{`${value} (unknown)`}</option>}
             </select>
@@ -116,11 +120,11 @@ function Choice({ label, value, options, onChange, hint, wide }) {
     );
 }
 
-function Num({ label, value, min, onChange, hint }) {
+function Num({ idp, label, value, min, onChange, hint }) {
     return (
         <div className="field">
-            <label>{label}</label>
-            <input type="number" min={min} step={1} value={value == null ? '' : value}
+            <label htmlFor={fieldId(idp, label)}>{label}</label>
+            <input id={fieldId(idp, label)} type="number" min={min} step={1} value={value == null ? '' : value}
                 onChange={(e) => onChange(e.target.value)} />
             {hint ? <div className="hint">{hint}</div> : null}
         </div>
@@ -138,18 +142,18 @@ const RESULT_HINTS = {
 };
 
 /** The Log fieldset of the monitor editor. */
-export function LogMonitorFields({ cfg, setCfg }) {
+export function LogMonitorFields({ cfg, setCfg, idp = 'sn-log' }) {
     const c = normalizeLogConfig(cfg);
     const shown = logFieldsShown(c);
     const eachNotification = c.condition === 'EACH' && c.outcome === 'NOTIFICATION';
     return (
         <div className="form-grid">
-            <Choice label="Minimum level" value={c.minLevel} options={LEVELS}
+            <Choice idp={idp} label="Minimum level" value={c.minLevel} options={LEVELS}
                 onChange={(v) => setCfg({ minLevel: v })}
                 hint="Lines at this level or a more severe one count." />
             <div className="field">
-                <label>Logger name prefix</label>
-                <input value={c.loggerPrefix} placeholder="e.g. transformer"
+                <label htmlFor={fieldId(idp, 'Logger name prefix')}>Logger name prefix</label>
+                <input id={fieldId(idp, 'Logger name prefix')} value={c.loggerPrefix} placeholder="e.g. transformer"
                     onChange={(e) => setCfg({ loggerPrefix: e.target.value })} />
                 <div className="hint">
                     Optional. Counts only loggers whose name starts with this. Script loggers are
@@ -157,8 +161,8 @@ export function LogMonitorFields({ cfg, setCfg }) {
                 </div>
             </div>
             <div className="field span-2">
-                <label>Pattern</label>
-                <input className="mono" value={c.pattern} placeholder="e.g. Connection refused|timed out"
+                <label htmlFor={fieldId(idp, 'Pattern')}>Pattern</label>
+                <input id={fieldId(idp, 'Pattern')} className="mono" value={c.pattern} placeholder="e.g. Connection refused|timed out"
                     onChange={(e) => setCfg({ pattern: e.target.value })} />
                 <div className="hint">
                     Optional Java regular expression, found anywhere in the message or in the
@@ -167,7 +171,7 @@ export function LogMonitorFields({ cfg, setCfg }) {
                 </div>
             </div>
 
-            <Choice label="When" value={c.condition} options={CONDITIONS}
+            <Choice idp={idp} label="When" value={c.condition} options={CONDITIONS}
                 onChange={(v) => setCfg({ condition: v })}
                 hint={eachNotification
                     ? 'Each matching line sends its own notification, up to 100 per node per collector '
@@ -176,23 +180,23 @@ export function LogMonitorFields({ cfg, setCfg }) {
                         ? 'A problem opens when at least one matching line is within the window.'
                         : WHEN_HINTS[c.condition]} />
             {shown.threshold ? (
-                <Num label="Number of lines" value={cfg.threshold} min={c.condition === 'AT_MOST' ? 0 : 1}
+                <Num idp={idp} label="Number of lines" value={cfg.threshold} min={c.condition === 'AT_MOST' ? 0 : 1}
                     onChange={(v) => setCfg({ threshold: v })} />
             ) : null}
             {shown.window ? (
-                <Num label="Window (seconds)" value={cfg.windowSeconds} min={1}
+                <Num idp={idp} label="Window (seconds)" value={cfg.windowSeconds} min={1}
                     onChange={(v) => setCfg({ windowSeconds: v })}
                     hint="At least the evaluator interval and at most the sample retention." />
             ) : null}
 
-            <Choice label="Result" value={c.outcome} options={OUTCOMES}
+            <Choice idp={idp} label="Result" value={c.outcome} options={OUTCOMES}
                 onChange={(v) => setCfg({ outcome: v })} hint={RESULT_HINTS[c.outcome]} />
             {shown.clears ? (
-                <Choice label="Clears" value={c.clearMode} options={CLEAR_MODES}
+                <Choice idp={idp} label="Clears" value={c.clearMode} options={CLEAR_MODES}
                     onChange={(v) => setCfg({ clearMode: v })} />
             ) : null}
             {shown.clearAfter ? (
-                <Num label="Clear after (seconds)" value={cfg.clearAfterSeconds} min={1}
+                <Num idp={idp} label="Clear after (seconds)" value={cfg.clearAfterSeconds} min={1}
                     onChange={(v) => setCfg({ clearAfterSeconds: v })}
                     hint="Counted from the last time the condition was true." />
             ) : null}

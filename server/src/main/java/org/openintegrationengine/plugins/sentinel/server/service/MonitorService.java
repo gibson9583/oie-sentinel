@@ -108,9 +108,19 @@ public final class MonitorService {
     public static Monitor get(int id) {
         Monitor monitor = MonitorRepository.getMonitor(id);
         if (monitor == null) {
-            throw new NoSuchElementException("No monitor with id " + id);
+            throw notFound(id);
         }
         return monitor;
+    }
+
+    /** The answer for an id no monitor has, used too where a monitor must look as if it doesn't exist. */
+    public static NoSuchElementException notFound(int id) {
+        return new NoSuchElementException("No monitor with id " + id);
+    }
+
+    /** The answer for a suppression by a monitor that doesn't exist, or by a Log monitor the caller can't see. */
+    private static IllegalArgumentException missingParent(int id) {
+        return new IllegalArgumentException("Suppressing monitor " + id + " does not exist");
     }
 
     /** Hidden and missing definitions use the same not-found response. */
@@ -170,12 +180,25 @@ public final class MonitorService {
      * @throws IllegalArgumentException if validation fails
      */
     public static Monitor create(Monitor monitor, int userId) {
-        return create(monitor, userId, Runnable::run);
+        return create(monitor, userId, false);
+    }
+
+    /**
+     * As {@link #create(Monitor, int)}. With {@code hideLog}, for a caller with
+     * channel restrictions, a Log monitor named as the suppressing monitor is
+     * refused exactly as one that doesn't exist, at the same point of the checks.
+     */
+    public static Monitor create(Monitor monitor, int userId, boolean hideLog) {
+        return create(monitor, userId, hideLog, Runnable::run);
     }
 
     /** Import defers the audit event until its entry transaction commits. */
     static Monitor create(Monitor monitor, int userId, Consumer<Runnable> afterCommit) {
-        validate(monitor, null);
+        return create(monitor, userId, false, afterCommit);
+    }
+
+    private static Monitor create(Monitor monitor, int userId, boolean hideLog, Consumer<Runnable> afterCommit) {
+        validate(monitor, null, hideLog);
         Instant now = Instant.now();
         monitor.setId(null);
         monitor.setCreatedBy(userId);
@@ -200,13 +223,23 @@ public final class MonitorService {
      * @throws IllegalArgumentException if validation fails
      */
     public static Monitor update(int id, Monitor monitor, int userId) {
-        return update(id, monitor, userId, Runnable::run);
+        return update(id, monitor, userId, false);
+    }
+
+    /** As {@link #update(int, Monitor, int)}, with {@code hideLog} as for {@link #create(Monitor, int, boolean)}. */
+    public static Monitor update(int id, Monitor monitor, int userId, boolean hideLog) {
+        return update(id, monitor, userId, hideLog, Runnable::run);
     }
 
     /** Import defers the audit event until its entry transaction commits. */
     static Monitor update(int id, Monitor monitor, int userId, Consumer<Runnable> afterCommit) {
+        return update(id, monitor, userId, false, afterCommit);
+    }
+
+    private static Monitor update(int id, Monitor monitor, int userId, boolean hideLog,
+            Consumer<Runnable> afterCommit) {
         Monitor existing = get(id);
-        validate(monitor, existing);
+        validate(monitor, existing, hideLog);
         monitor.setId(id);
         monitor.setCreatedBy(existing.getCreatedBy());
         monitor.setCreatedTime(existing.getCreatedTime());
@@ -240,6 +273,8 @@ public final class MonitorService {
         }
         MonitorRepository.deleteMonitor(id);
         SentinelAuditLog.monitorDeleted(userId, existing);
+        // After the delete: if this stops part way, the plugin's next start finishes it.
+        ActionMonitorReferences.removeMonitor(id, userId);
     }
 
     /**
@@ -428,8 +463,9 @@ public final class MonitorService {
      * @param existing the stored monitor on update, {@code null} on create;
      *                 its id exempts it from the uniqueness and cycle checks,
      *                 and its type decides which type changes are allowed
+     * @param hideLog  a Log suppressing monitor is answered as a missing one
      */
-    private static void validate(Monitor monitor, Monitor existing) {
+    private static void validate(Monitor monitor, Monitor existing, boolean hideLog) {
         Integer selfId = existing != null ? existing.getId() : null;
         if (monitor == null) {
             throw new IllegalArgumentException("Monitor body is required");
@@ -465,7 +501,7 @@ public final class MonitorService {
         }
         monitor.setRunbookUrl(validateRunbookUrl(monitor.getRunbookUrl()));
         validateConfig(monitor);
-        requireValidSuppression(monitor.getSuppressedByMonitorId(), selfId, monitor.getMonitorType());
+        requireValidSuppression(monitor.getSuppressedByMonitorId(), selfId, monitor.getMonitorType(), hideLog);
         requireUniqueName(monitor.getName(), selfId);
     }
 
@@ -744,9 +780,11 @@ public final class MonitorService {
      * each monitor has at most one parent, so the "graph" is a functional
      * chain) with a visited set so a pre-existing cycle introduced by direct
      * DB edits cannot loop this validation forever. A parent of the other
-     * subject kind is rejected too; see {@link MonitorSubjectRules}.
+     * subject kind is rejected too; see {@link MonitorSubjectRules}. With
+     * {@code hideLog}, a Log parent gets the missing parent's answer.
      */
-    private static void requireValidSuppression(Integer suppressedByMonitorId, Integer selfId, MonitorType type) {
+    private static void requireValidSuppression(Integer suppressedByMonitorId, Integer selfId, MonitorType type,
+            boolean hideLog) {
         if (suppressedByMonitorId == null) {
             return;
         }
@@ -754,9 +792,9 @@ public final class MonitorService {
             throw new IllegalArgumentException("A monitor cannot be suppressed by itself");
         }
         Monitor parent = MonitorRepository.getMonitor(suppressedByMonitorId);
-        if (parent == null) {
-            throw new IllegalArgumentException("Suppressing monitor " + suppressedByMonitorId
-                    + " does not exist");
+        if (parent == null || hideLog && parent.getMonitorType() != null
+                && parent.getMonitorType().kind() != MonitorKind.CHANNEL) {
+            throw missingParent(suppressedByMonitorId);
         }
         MonitorSubjectRules.requireSameKindParent(type, parent);
         Set<Integer> visited = new HashSet<>();

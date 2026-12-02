@@ -82,6 +82,20 @@ function Row({ label, children }) {
     );
 }
 
+/*
+ * What the list of matched lines is. They are the deciding window's own lines,
+ * but each count row keeps only its newest 10, so a row reaching past the
+ * window's end may have kept none of its lines inside it.
+ */
+export function matchedLinesHint(shown, counted) {
+    if (typeof counted === 'number' && shown >= counted) {
+        return 'The matching lines from this window, oldest first.';
+    }
+    return 'Matching lines from this window, oldest first' + (typeof counted === 'number'
+        ? `: ${fmtNum(shown)} of its ${fmtNum(counted)}` : '')
+        + '. Each count row keeps only its newest 10 lines, and at most 10 are shown.';
+}
+
 /** The condition, count, window, per-node counts and matched lines of a Log alert. */
 export function MatchesPanel({ details, notification }) {
     const d = details || {};
@@ -89,6 +103,8 @@ export function MatchesPanel({ details, notification }) {
         ? Object.entries(d.perNode) : [];
     const matches = Array.isArray(d.matches) ? d.matches : null;
     const condition = conditionText(d);
+    // Several windows were checked at once, after a late check: say which one decided it.
+    const severalWindows = typeof d.windows === 'number' && d.windows > 1;
     return (
         <div>
             <table className="dt">
@@ -97,9 +113,19 @@ export function MatchesPanel({ details, notification }) {
                     <Row label="Matching lines">
                         {fmtNum(d.count)}
                         {d.windowSeconds != null ? (
-                            <span className="text-text-dim">{` in the last ${fmtNum(d.windowSeconds)} seconds`}</span>
+                            <span className="text-text-dim">{severalWindows
+                                ? ` in the ${fmtNum(d.windowSeconds)} seconds from ${fmtTime(d.windowStart)} to ${fmtTime(d.windowEnd)}`
+                                : ` in the last ${fmtNum(d.windowSeconds)} seconds`}</span>
                         ) : null}
                     </Row>
+                    {severalWindows && d.spanCount != null ? (
+                        <Row label="Since the previous check">
+                            {fmtNum(d.spanCount)}
+                            <span className="text-text-dim">
+                                {` from ${fmtTime(d.spanStart)} to ${fmtTime(d.judgedThrough)}, every ${fmtNum(d.windowSeconds)} seconds in it checked`}
+                            </span>
+                        </Row>
+                    ) : null}
                     {perNode.map(([node, count]) => (
                         <Row key={node} label={<>Node <span className="mono">{node}</span></>}>{fmtNum(count)}</Row>
                     ))}
@@ -124,7 +150,7 @@ export function MatchesPanel({ details, notification }) {
                 <div className="sn-hint">No matched lines were kept.</div>
             ) : (
                 <>
-                    <div className="sn-hint" style={{ marginBottom: 4 }}>The newest matching lines, oldest first.</div>
+                    <div className="sn-hint" style={{ marginBottom: 4 }}>{matchedLinesHint(matches.length, d.count)}</div>
                     {matches.map((line, i) => <MatchedLine key={i} line={line} />)}
                 </>
             )}

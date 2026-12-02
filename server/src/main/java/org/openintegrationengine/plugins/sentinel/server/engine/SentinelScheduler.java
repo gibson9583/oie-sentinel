@@ -6,7 +6,9 @@
 package org.openintegrationengine.plugins.sentinel.server.engine;
 
 import java.time.Instant;
+import java.util.Date;
 import java.util.Properties;
+import java.util.function.IntSupplier;
 
 import org.quartz.CronScheduleBuilder;
 import org.quartz.Job;
@@ -111,6 +113,12 @@ public final class SentinelScheduler {
     /** The live scheduler; null whenever the plugin is stopped. */
     private volatile Scheduler scheduler;
 
+    /** Set while shutdown() waits for running jobs; a log flush then leaves its trigger alone. */
+    private volatile boolean shuttingDown;
+
+    /** Orders a flush's move to the stored interval with a settings save's reschedule. */
+    private final Object logFlushLock = new Object();
+
     // Null during a collector schedule change. Published after Quartz returns,
     // because a trigger's startTime precedes its possibly delayed installation.
     private volatile Instant collectorCoverageSince;
@@ -178,6 +186,7 @@ public final class SentinelScheduler {
      *         will ever run"
      */
     public synchronized void start(SentinelSettings settings) {
+        shuttingDown = false;
         if (scheduler != null) {
             log.warn("Sentinel scheduler already started; ignoring duplicate start request");
             return;
@@ -261,11 +270,10 @@ public final class SentinelScheduler {
                     collectorCoverageSince = Instant.now();
                 }
             }
-            if (intervalSeconds(scheduler, LOG_FLUSH_TRIGGER) != settings.getCollectorIntervalSeconds()) {
-                scheduler.rescheduleJob(TriggerKey.triggerKey(LOG_FLUSH_TRIGGER, GROUP),
-                        intervalTrigger(LOG_FLUSH_TRIGGER,
-                                scheduler.getJobDetail(JobKey.jobKey(LOG_FLUSH_JOB, GROUP)),
-                                settings.getCollectorIntervalSeconds()));
+            synchronized (logFlushLock) {
+                if (intervalSeconds(scheduler, LOG_FLUSH_TRIGGER) != settings.getCollectorIntervalSeconds()) {
+                    rescheduleLogFlush(scheduler, settings.getCollectorIntervalSeconds());
+                }
             }
             scheduler.rescheduleJob(TriggerKey.triggerKey(EVALUATOR_TRIGGER, GROUP),
                     intervalTrigger(EVALUATOR_TRIGGER,
@@ -277,6 +285,53 @@ public final class SentinelScheduler {
         } catch (SchedulerException e) {
             throw new RuntimeException("Failed to reschedule the Sentinel jobs", e);
         }
+    }
+
+    /**
+     * Makes the log flush follow the stored collector interval. A settings
+     * save reschedules only the node that served it; every node's flush calls
+     * this on each run, so a node picks up a changed interval on its next
+     * count run. The stored value is read under the same lock as the save's
+     * reschedule, so a flush that read the settings before a save can't put
+     * the old interval back. The new trigger first fires one interval from
+     * now, not at once. Does nothing while the scheduler shuts down, and is
+     * not synchronized on this object, because shutdown() holds that while it
+     * waits for running jobs, this one included. Never throws.
+     *
+     * @param stored reads the stored collector interval, in seconds
+     */
+    public void followLogFlushInterval(IntSupplier stored) {
+        Scheduler current = scheduler;
+        if (current == null || shuttingDown) {
+            return;
+        }
+        synchronized (logFlushLock) {
+            try {
+                int intervalSeconds = stored.getAsInt();
+                if (intervalSeconds > 0 && !shuttingDown
+                        && intervalSeconds(current, LOG_FLUSH_TRIGGER) != intervalSeconds) {
+                    rescheduleLogFlush(current, intervalSeconds);
+                    log.info("Sentinel log flush now runs every {}s, the stored collector interval",
+                            intervalSeconds);
+                }
+            } catch (SchedulerException | RuntimeException e) {
+                if (!shuttingDown) {
+                    log.warn("Could not move the Sentinel log flush to the stored collector interval", e);
+                }
+            }
+        }
+    }
+
+    /** Replaces the log flush trigger with one that first fires an interval from now. */
+    private static void rescheduleLogFlush(Scheduler current, int intervalSeconds) throws SchedulerException {
+        current.rescheduleJob(TriggerKey.triggerKey(LOG_FLUSH_TRIGGER, GROUP),
+                TriggerBuilder.newTrigger()
+                        .withIdentity(LOG_FLUSH_TRIGGER, GROUP)
+                        .forJob(current.getJobDetail(JobKey.jobKey(LOG_FLUSH_JOB, GROUP)))
+                        .startAt(Date.from(Instant.now().plusSeconds(intervalSeconds)))
+                        .withSchedule(SimpleScheduleBuilder.repeatSecondlyForever(intervalSeconds)
+                                .withMisfireHandlingInstructionNextWithRemainingCount())
+                        .build());
     }
 
     /**
@@ -294,6 +349,7 @@ public final class SentinelScheduler {
         if (scheduler == null) {
             return;
         }
+        shuttingDown = true;
         try {
             scheduler.shutdown(true);
             log.info("Sentinel scheduler shut down");

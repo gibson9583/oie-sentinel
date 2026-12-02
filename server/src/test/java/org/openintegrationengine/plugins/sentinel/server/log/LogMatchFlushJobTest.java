@@ -14,6 +14,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -32,9 +35,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.impl.Log4jLogEvent;
+import org.apache.logging.log4j.message.SimpleMessage;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -55,6 +62,7 @@ import org.openintegrationengine.plugins.sentinel.shared.model.AlertEvent;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertKind;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertStatus;
 import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
+import org.openintegrationengine.plugins.sentinel.shared.model.MonitorType;
 import org.openintegrationengine.plugins.sentinel.shared.model.Severity;
 import org.openintegrationengine.plugins.sentinel.shared.model.SubjectType;
 
@@ -99,6 +107,11 @@ class LogMatchFlushJobTest {
 
     private void flush() {
         LogMatchFlushJob.flush(pipeline, "node-a");
+    }
+
+    /** A flush at a given time; its rows say how far counting had reached by then. */
+    private void flushAt(Instant at) {
+        LogMatchFlushJob.flush(pipeline, "node-a", () -> at);
     }
 
     private void matched(Level level, String logger, String message, long timeMillis) {
@@ -176,8 +189,10 @@ class LogMatchFlushJobTest {
         assertEquals(List.of(), rows(disabled));
         assertEquals(List.of(), rows(broken), "an invalid config is not counted, so it has no data");
 
+        // A kept line shows the time it counts at, which is never before what the last row covered, so the
+        // line with its own time shown is from after that.
         matched(Level.ERROR, "com.example.Engine", "boom", 1L);
-        matched(Level.DEBUG, "transformer", "MSH|^~\\&|A", Instant.parse("2026-11-21T12:00:00.007Z").toEpochMilli());
+        matched(Level.DEBUG, "transformer", "MSH|^~\\&|A", Instant.parse("2099-11-21T12:00:00.007Z").toEpochMilli());
         Instant before = Instant.now();
         flush();
 
@@ -186,11 +201,13 @@ class LogMatchFlushJobTest {
         assertEquals("node-a", errorRow.nodeId());
         assertNull(errorRow.channelId());
         assertNull(errorRow.samplesJson());
-        assertFalse(errorRow.sampleTime().isBefore(before.truncatedTo(ChronoUnit.MILLIS)));
+        assertEquals(before.minusMillis(LogPipeline.APPENDER_MARGIN_MILLIS).truncatedTo(ChronoUnit.SECONDS),
+                errorRow.sampleTime().truncatedTo(ChronoUnit.SECONDS),
+                "with nothing waiting, a row covers up to the appender margin before the flush");
 
         JsonNode samples = Json.mapper().readTree(rows(scripts).get(1).samplesJson());
         assertEquals(1, samples.size());
-        assertEquals("{\"time\":\"2026-11-21T12:00:00.007Z\",\"node\":\"node-a\",\"level\":\"DEBUG\","
+        assertEquals("{\"time\":\"2099-11-21T12:00:00.007Z\",\"node\":\"node-a\",\"level\":\"DEBUG\","
                 + "\"logger\":\"transformer\",\"message\":\"MSH|^~\\\\&|A\"}", samples.get(0).toString());
     }
 
@@ -260,7 +277,7 @@ class LogMatchFlushJobTest {
         Monitor withMatches = database.logMonitor("with matches",
                 "{\"condition\": \"EACH\", \"outcome\": \"NOTIFICATION\", \"includeMatches\": true}");
         flush();
-        Instant at = Instant.parse("2026-11-21T12:00:00.007Z");
+        Instant at = Instant.parse("2099-11-21T12:00:00.007Z");
         matched(Level.ERROR, "com.example.Engine", "boom", at.toEpochMilli());
         flush();
 
@@ -280,7 +297,7 @@ class LogMatchFlushJobTest {
         assertEquals("{\"condition\":\"EACH\",\"count\":1,\"node\":\"node-a\"}", notification.getDetailsJson());
 
         JsonNode details = Json.mapper().readTree(notifications(withMatches).get(0).getDetailsJson());
-        assertEquals("{\"time\":\"2026-11-21T12:00:00.007Z\",\"node\":\"node-a\",\"level\":\"ERROR\","
+        assertEquals("{\"time\":\"2099-11-21T12:00:00.007Z\",\"node\":\"node-a\",\"level\":\"ERROR\","
                 + "\"logger\":\"com.example.Engine\",\"message\":\"boom\"}", details.path("matches").get(0).toString());
         assertEquals(List.of(0L, 1L), counts(rows(bare)), "the counts are written as for any Log monitor");
     }
@@ -419,23 +436,259 @@ class LogMatchFlushJobTest {
         assertNull(pipeline.notCountingReason());
     }
 
+    /**
+     * The review's case: a heartbeat waiting in the queue at a flush. That
+     * row must not say the node counted past it, or the window ends after the
+     * heartbeat, finds no line in it and reports it missing.
+     */
+    @Test
+    void aHeartbeatStillQueuedAtAFlushIsNotReportedMissing() throws Exception {
+        Monitor heartbeat = database.logMonitor("heartbeat",
+                "{\"condition\": \"AT_MOST\", \"threshold\": 0, \"windowSeconds\": 60}");
+        // The matcher thread isn't started; the test checks queued lines itself. Log capture counts as healthy.
+        LogPipeline healthy = spy(pipeline);
+        doReturn(null).when(healthy).notCountingReason();
+        Instant t = Instant.now().minusSeconds(300);
+        LogMatchFlushJob.flush(healthy, "node-a", () -> t);
+        healthy.queue().offer(heartbeatAt(t.plusSeconds(28)));
+        healthy.matcher().processNext();
+        LogMatchFlushJob.flush(healthy, "node-a", () -> t.plusSeconds(30));
+        LogMatchFlushJob.flush(healthy, "node-a", () -> t.plusSeconds(60));
+        healthy.queue().offer(heartbeatAt(t.plusSeconds(85)));
+        LogMatchFlushJob.flush(healthy, "node-a", () -> t.plusSeconds(90));
+
+        EvaluationOutcome waiting = LogEventsEvaluator.evaluate(heartbeat, t.plusSeconds(90));
+        assertNotEquals(EvaluationOutcome.Result.BREACH, waiting.getResult(), waiting.getValueJson());
+
+        healthy.matcher().processNext();
+        LogMatchFlushJob.flush(healthy, "node-a", () -> t.plusSeconds(120));
+        EvaluationOutcome counted = LogEventsEvaluator.evaluate(heartbeat, t.plusSeconds(120));
+        assertEquals(EvaluationOutcome.Result.OK, counted.getResult(), counted.getValueJson());
+        assertEquals(List.of(0L, 1L, 0L, 0L, 1L), counts(rows(heartbeat)));
+    }
+
+    /** A monitor's stored per-second counts, oldest row first. */
+    private List<String> secondCounts(Monitor monitor) throws SQLException {
+        List<String> stored = new ArrayList<>();
+        try (Connection connection = database.connection(); Statement sql = connection.createStatement();
+                ResultSet result = sql.executeQuery("SELECT second_counts FROM sentinel_match_sample WHERE monitor_id = "
+                        + monitor.getId() + " ORDER BY sample_time, id")) {
+            while (result.next()) {
+                stored.add(result.getString(1));
+            }
+        }
+        return stored;
+    }
+
+    private static List<String> fieldNames(String json) throws Exception {
+        List<String> names = new ArrayList<>();
+        Json.mapper().readTree(json).fieldNames().forEachRemaining(names::add);
+        return names;
+    }
+
+    /**
+     * An incomplete row keeps when its flush had drained and taken its
+     * completeness, which is after its own time (where counting had reached):
+     * a line it lost can be that new. A complete row keeps nothing of the kind.
+     */
+    @Test
+    void anIncompleteRowKeepsWhenItsLossWasTaken() throws Exception {
+        Monitor monitor = database.logMonitor("errors", "{}");
+        LogPipeline healthy = spy(pipeline);
+        doReturn(null).when(healthy).notCountingReason();
+        Instant t = Instant.now().minusSeconds(300);
+        LogMatchFlushJob.flush(healthy, "node-a", () -> t);
+        LogMatchFlushJob.flush(healthy, "node-a", () -> t.plusSeconds(30));
+
+        List<MatchSample> rows = rows(monitor);
+        assertEquals(List.of(false, true), completes(rows), "the first row after a start is incomplete");
+        List<String> stored = secondCounts(monitor);
+        assertEquals(t.toEpochMilli(), Json.mapper().readTree(stored.get(0)).get("until").asLong());
+        assertTrue(rows.get(0).sampleTime().isBefore(t), "the row's own time is where counting had reached");
+        assertNull(stored.get(1), "a complete row with nothing matched keeps no per-second counts");
+    }
+
+    /**
+     * A line the matcher fails on while a flush works out its row's time: the
+     * row says counting reached past that line, so the row must be the one
+     * marked incomplete. Marked on the next row instead, the loss would sit
+     * before that row's interval, and the windows holding it would be judged
+     * complete.
+     */
+    @Test
+    void aLineLostWhileAFlushTakesItsTimeMakesThatRowIncomplete() {
+        Monitor monitor = database.logMonitor("errors", "{}");
+        LogPipeline healthy = spy(pipeline);
+        doReturn(null).when(healthy).notCountingReason();
+        Instant t = Instant.now().minusSeconds(300);
+        LogMatchFlushJob.flush(healthy, "node-a", () -> t);
+        LogMatchFlushJob.flush(healthy, "node-a", () -> t.plusSeconds(30));
+        doAnswer(call -> {
+            healthy.counter().internalError();
+            return call.callRealMethod();
+        }).when(healthy).coveredThrough(any());
+        LogMatchFlushJob.flush(healthy, "node-a", () -> t.plusSeconds(60));
+        doCallRealMethod().when(healthy).coveredThrough(any());
+        LogMatchFlushJob.flush(healthy, "node-a", () -> t.plusSeconds(90));
+        assertEquals(List.of(false, true, false, true), completes(rows(monitor)));
+    }
+
+    /**
+     * A line still waiting at a flush holds the row's time back to it; the row
+     * then says when it was written, so the node still counts as writing.
+     */
+    @Test
+    void aRowABacklogHeldBackSaysWhenItWasWritten() throws Exception {
+        Monitor monitor = database.logMonitor("heartbeat", "{}");
+        LogPipeline healthy = spy(pipeline);
+        doReturn(null).when(healthy).notCountingReason();
+        Instant t = Instant.now().minusSeconds(300).truncatedTo(ChronoUnit.MILLIS);
+        LogMatchFlushJob.flush(healthy, "node-a", () -> t);
+        healthy.queue().offer(heartbeatAt(t.plusSeconds(5)));
+        LogMatchFlushJob.flush(healthy, "node-a", () -> t.plusSeconds(30));
+        healthy.matcher().processNext();
+        LogMatchFlushJob.flush(healthy, "node-a", () -> t.plusSeconds(60));
+
+        List<MatchSample> rows = rows(monitor);
+        assertEquals(t.plusSeconds(5), rows.get(1).sampleTime(), "held back to the waiting line");
+        List<String> stored = secondCounts(monitor);
+        assertEquals(t.plusSeconds(30).toEpochMilli(), Json.mapper().readTree(stored.get(1)).get("written").asLong());
+        assertFalse(stored.get(2).contains("written"), "a row written on time keeps no write time: " + stored.get(2));
+    }
+
+    private static LogEvent heartbeatAt(Instant time) {
+        return Log4jLogEvent.newBuilder().setLevel(Level.ERROR).setLoggerName("heartbeat")
+                .setMessage(new SimpleMessage("HEARTBEAT")).setTimeMillis(time.toEpochMilli()).build();
+    }
+
+    /**
+     * The review's case: a line logged before a save, still queued when the
+     * new definition is loaded, matches the new pattern. It belongs to the
+     * old definition, so it neither counts nor notifies.
+     */
+    @Test
+    void aLineQueuedBeforeASaveIsNotCountedOrSentByTheNewDefinition() throws Exception {
+        Monitor monitor = database.logMonitor("deploys",
+                "{\"pattern\": \"ALPHA\", \"condition\": \"EACH\", \"outcome\": \"NOTIFICATION\"}");
+        Instant t = Instant.now().minusSeconds(60);
+        flushAt(t); // the matcher thread isn't started; the test checks queued lines itself
+        pipeline.queue().offer(Log4jLogEvent.newBuilder().setLevel(Level.ERROR).setLoggerName("deploy")
+                .setMessage(new SimpleMessage("BETA deployed")).setTimeMillis(t.plusSeconds(5).toEpochMilli()).build());
+        monitor.setConfigJson("{\"pattern\": \"BETA\", \"condition\": \"EACH\", \"outcome\": \"NOTIFICATION\"}");
+        monitor.setUpdatedTime(t.plusSeconds(10));
+        MonitorRepository.updateMonitor(monitor);
+        flushAt(t.plusSeconds(12));
+        assertTrue(pipeline.matcher().processNext());
+        flushAt(t.plusSeconds(20));
+
+        assertEquals(List.of(), notifications(monitor));
+        assertEquals(List.of(0L, 0L, 0L), counts(rows(monitor)));
+    }
+
+    /**
+     * MySQL's DATETIME stores a save at 10.4 seconds as 10. A line logged at
+     * 10.2, before the save, still queued when the flush at 10.6 switches to
+     * the new definition, belongs to the old one, so it isn't counted though
+     * it is later than the stored save time.
+     */
+    @Test
+    void aLineLoggedBeforeASaveIsNotCountedThoughTheStoredSaveTimeWasRoundedDown() throws Exception {
+        Monitor monitor = database.logMonitor("deploys", "{\"pattern\": \"ALPHA\"}");
+        Instant t = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(60);
+        flushAt(t); // the matcher thread isn't started; the test checks queued lines itself
+        pipeline.queue().offer(Log4jLogEvent.newBuilder().setLevel(Level.ERROR).setLoggerName("deploy")
+                .setMessage(new SimpleMessage("BETA deployed")).setTimeMillis(t.plusMillis(10_200).toEpochMilli())
+                .build());
+        monitor.setConfigJson("{\"pattern\": \"BETA\"}");
+        monitor.setUpdatedTime(t.plusSeconds(10)); // saved at 10.4, stored rounded down
+        MonitorRepository.updateMonitor(monitor);
+        flushAt(t.plusMillis(10_600));
+        assertTrue(pipeline.matcher().processNext());
+        flushAt(t.plusSeconds(20));
+
+        assertEquals(List.of(0L, 0L, 0L), counts(rows(monitor)), "the line belongs to the old definition");
+    }
+
+    /**
+     * A save while a flush is listing the monitors: that flush counts under
+     * the old definition, so its rows are stamped before the save and never
+     * count under the new one.
+     */
+    @Test
+    void aMonitorSavedWhileAFlushListsTheMonitorsDoesNotCountThatFlushUnderItsNewRule() throws Exception {
+        counting();
+        Monitor monitor = database.logMonitor("alpha", "{\"pattern\": \"ALPHA\"}");
+        Instant t = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(120);
+        flushAt(t);
+        matched(Level.ERROR, "x", "ALPHA after the save", t.plusMillis(31_500).toEpochMilli());
+        AtomicReference<Instant> clock = new AtomicReference<>(t.plusSeconds(30));
+        try (MockedStatic<MonitorRepository> monitors = mockStatic(MonitorRepository.class, CALLS_REAL_METHODS)) {
+            monitors.when(() -> MonitorRepository.listMonitors(null, MonitorType.LOG_EVENTS, Boolean.TRUE, null))
+                    .thenAnswer(call -> {
+                        Object listed = call.callRealMethod();
+                        Monitor saved = MonitorRepository.getMonitor(monitor.getId());
+                        saved.setConfigJson("{\"pattern\": \"BETA\"}");
+                        saved.setUpdatedTime(t.plusSeconds(31));
+                        MonitorRepository.updateMonitor(saved);
+                        clock.set(t.plusSeconds(32));
+                        return listed;
+                    });
+            LogMatchFlushJob.flush(pipeline, "node-a", clock::get);
+        }
+        flushAt(t.plusSeconds(40));
+
+        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(MonitorRepository.getMonitor(monitor.getId()),
+                t.plusSeconds(40));
+        assertNotEquals(EvaluationOutcome.Result.BREACH, outcome.getResult(), outcome.getValueJson());
+        assertEquals(0, Json.mapper().readTree(outcome.getValueJson()).path("count").asLong());
+    }
+
+    /**
+     * A run straight after the one that loaded a saved definition, inside the
+     * same second (Quartz runs a late job again at once), writes its row at
+     * the save rather than a second before the run, so the evaluator, which
+     * leaves out rows from before the save, still reads the line logged since.
+     */
+    @Test
+    void aRowWrittenWithinASecondOfTheSaveIsStampedAtTheSave() throws Exception {
+        counting();
+        Monitor monitor = database.logMonitor("errors", "{\"threshold\": 1}");
+        Instant t = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(120);
+        Instant saved = t.plusMillis(10_400);
+        monitor.setUpdatedTime(saved);
+        MonitorRepository.updateMonitor(monitor);
+        flushAt(saved.plusMillis(100)); // loads the saved definition
+        matched(Level.ERROR, "x", "logged after the save", saved.plusMillis(300).toEpochMilli());
+        flushAt(saved.plusMillis(600)); // the run straight after
+        flushAt(saved.plusSeconds(30));
+        flushAt(saved.plusSeconds(60));
+
+        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(MonitorRepository.getMonitor(monitor.getId()),
+                saved.plusSeconds(60));
+        assertEquals(1, Json.mapper().readTree(outcome.getValueJson()).path("count").asLong(), outcome.getValueJson());
+        assertEquals(EvaluationOutcome.Result.BREACH, outcome.getResult());
+        assertEquals(List.of(saved, saved), rows(monitor).stream().limit(2).map(MatchSample::sampleTime).toList(),
+                "a second before either run is before the save");
+    }
+
     @Test
     void savingAMonitorStartsItsCountAfreshSoLinesMatchedByTheOldRuleNeverCount() throws Exception {
         counting();
         Monitor monitor = database.logMonitor("alpha", "{\"pattern\": \"ALPHA\", \"includeMatches\": true}");
-        flush();
-        matched(Level.ERROR, "x", "ALPHA only", System.currentTimeMillis());
-        flush();
-        matched(Level.ERROR, "x", "ALPHA only, not written yet", System.currentTimeMillis());
-        assertEquals(EvaluationOutcome.Result.BREACH, LogEventsEvaluator.evaluate(monitor, Instant.now()).getResult(),
-                "the old rule breaches");
+        Instant t = Instant.now().minusSeconds(60);
+        flushAt(t);
+        matched(Level.ERROR, "x", "ALPHA only", t.plusSeconds(5).toEpochMilli());
+        flushAt(t.plusSeconds(10));
+        matched(Level.ERROR, "x", "ALPHA only, not written yet", t.plusSeconds(11).toEpochMilli());
+        assertEquals(EvaluationOutcome.Result.BREACH,
+                LogEventsEvaluator.evaluate(monitor, t.plusSeconds(10)).getResult(), "the old rule breaches");
 
         monitor.setConfigJson("{\"pattern\": \"BETA\", \"includeMatches\": true}");
-        monitor.setUpdatedTime(Instant.now());
+        monitor.setUpdatedTime(t.plusSeconds(12));
         MonitorRepository.updateMonitor(monitor);
-        flush();
+        flushAt(t.plusSeconds(20));
 
-        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, Instant.now());
+        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, t.plusSeconds(20));
         assertNotEquals(EvaluationOutcome.Result.BREACH, outcome.getResult(), outcome.getValueJson());
         assertEquals(0, Json.mapper().readTree(outcome.getValueJson()).path("count").asLong());
         assertFalse(outcome.getValueJson().contains("ALPHA"), outcome.getValueJson());
@@ -447,17 +700,19 @@ class LogMatchFlushJobTest {
         counting();
         Monitor toggled = database.logMonitor("toggled", "{}");
         Monitor steady = database.logMonitor("steady", "{}");
-        flush();
-        matched(Level.ERROR, "x", "matched before the disable", System.currentTimeMillis());
-        flush();
+        // The flushes before the enable play out in the last minute, so its stamp comes after them.
+        Instant t = Instant.now().minusSeconds(60);
+        flushAt(t);
+        matched(Level.ERROR, "x", "matched before the disable", t.plusSeconds(5).toEpochMilli());
+        flushAt(t.plusSeconds(10));
         try (MockedStatic<SentinelAuditLog> audit = mockStatic(SentinelAuditLog.class)) {
             MonitorService.setEnabled(toggled.getId(), false, 1);
-            flush();
+            flushAt(t.plusSeconds(20));
             MonitorService.setEnabled(toggled.getId(), true, 1);
             MonitorService.setEnabled(steady.getId(), true, 1);
         }
-        flush();
-        Instant now = Instant.now();
+        Instant now = Instant.now().plusSeconds(5);
+        flushAt(now);
 
         EvaluationOutcome afresh = LogEventsEvaluator.evaluate(MonitorRepository.getMonitor(toggled.getId()), now);
         assertNotEquals(EvaluationOutcome.Result.BREACH, afresh.getResult(), afresh.getValueJson());
@@ -476,7 +731,8 @@ class LogMatchFlushJobTest {
         counting();
         Monitor monitor = database.logMonitor("errors", "{}");
         flush();
-        long start = System.currentTimeMillis() - 4_000_000L;
+        // Ahead of now: a line older than what a row already covered counts at that time instead.
+        long start = System.currentTimeMillis() + 60_000L;
         for (int second = 0; second < 3_600; second++) {
             matched(Level.ERROR, "x", "at the cap", start + second * 1_000L);
         }
@@ -494,9 +750,10 @@ class LogMatchFlushJobTest {
                 stored.add(result.getString(1));
             }
         }
-        assertNull(stored.get(0), "nothing matched");
+        assertEquals(List.of("until"), fieldNames(stored.get(0)), "nothing matched, and the first row is incomplete");
         assertEquals(3_600, Json.mapper().readTree(stored.get(1)).size());
-        assertNull(stored.get(2), "past the cap only the total is kept");
+        assertEquals(List.of("until"), fieldNames(stored.get(2)),
+                "past the cap only the total is kept, and when its flush drained");
     }
 
     @Test
@@ -505,20 +762,21 @@ class LogMatchFlushJobTest {
         database.setting("evaluator.interval.seconds", 30);
         counting();
         Monitor monitor = database.logMonitor("errors", "{\"windowSeconds\": 30, \"includeMatches\": true}");
-        flush();
-        matched(Level.ERROR, "x", "logged a minute ago", System.currentTimeMillis() - 60_000);
-        flush();
+        Instant t = Instant.now().minusSeconds(120);
+        flushAt(t);
+        matched(Level.ERROR, "x", "logged a minute ago", t.plusSeconds(2).toEpochMilli());
+        flushAt(t.plusSeconds(62));
 
-        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, Instant.now());
+        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, t.plusSeconds(62));
         assertNotEquals(EvaluationOutcome.Result.BREACH, outcome.getResult(), outcome.getValueJson());
         JsonNode value = Json.mapper().readTree(outcome.getValueJson());
         assertEquals(30, value.path("windowSeconds").asInt());
         assertEquals(0, value.path("count").asLong());
         assertFalse(outcome.getValueJson().contains("a minute ago"), outcome.getValueJson());
 
-        matched(Level.ERROR, "x", "logged just now", System.currentTimeMillis());
-        flush();
-        outcome = LogEventsEvaluator.evaluate(monitor, Instant.now());
+        matched(Level.ERROR, "x", "logged just now", t.plusSeconds(63).toEpochMilli());
+        flushAt(t.plusSeconds(66));
+        outcome = LogEventsEvaluator.evaluate(monitor, t.plusSeconds(66));
         assertEquals(EvaluationOutcome.Result.BREACH, outcome.getResult(), outcome.getValueJson());
         assertEquals(1, Json.mapper().readTree(outcome.getValueJson()).path("count").asLong());
         assertTrue(outcome.getValueJson().contains("logged just now"), outcome.getValueJson());
@@ -530,19 +788,20 @@ class LogMatchFlushJobTest {
         counting();
         Monitor monitor = database.logMonitor("errors",
                 "{\"windowSeconds\": 60, \"threshold\": 2, \"includeMatches\": true}");
-        flush();
-        matched(Level.ERROR, "x", "logged before the window", System.currentTimeMillis() - 120_000);
+        Instant t = Instant.now().minusSeconds(300);
+        flushAt(t);
+        matched(Level.ERROR, "x", "logged before the window", t.plusSeconds(2).toEpochMilli());
         sql("RENAME TABLE sentinel_match_sample TO sentinel_match_sample_away");
         try {
-            flush();
+            flushAt(t.plusSeconds(30));
         } finally {
             sql("RENAME TABLE sentinel_match_sample_away TO sentinel_match_sample");
         }
-        matched(Level.ERROR, "x", "logged inside the window", System.currentTimeMillis());
-        flush();
+        matched(Level.ERROR, "x", "logged inside the window", t.plusSeconds(125).toEpochMilli());
+        flushAt(t.plusSeconds(130));
         assertEquals(List.of(0L, 2L), counts(rows(monitor)), "one late row holds both lines");
 
-        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, Instant.now());
+        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, t.plusSeconds(130));
         assertNotEquals(EvaluationOutcome.Result.BREACH, outcome.getResult(), outcome.getValueJson());
         assertEquals(1, Json.mapper().readTree(outcome.getValueJson()).path("count").asLong());
         assertFalse(outcome.getValueJson().contains("before the window"), outcome.getValueJson());
@@ -581,8 +840,8 @@ class LogMatchFlushJobTest {
         Monitor monitor = database.logMonitor("each", EACH_NOTIFICATION);
         start();
         flush();
-        Instant first = Instant.parse("2026-11-23T12:00:00.001Z");
-        Instant second = Instant.parse("2026-11-23T12:00:04.002Z");
+        Instant first = Instant.parse("2099-11-23T12:00:00.001Z");
+        Instant second = Instant.parse("2099-11-23T12:00:04.002Z");
         matched(Level.ERROR, "com.example.Engine", "first after the last flush", first.toEpochMilli());
         matched(Level.ERROR, "com.example.Engine", "second after the last flush", second.toEpochMilli());
 

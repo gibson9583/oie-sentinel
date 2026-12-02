@@ -63,13 +63,21 @@ immediately.
 The monitor editor asks for the kind first: **Channel** for the seven channel types above, or
 **Log** for the Log lines type. A Log monitor's condition is **Each occurrence** (each matching
 line), **At least** N matching lines within a window (too many), or **At most** N within a window
-(too few, such as a missing heartbeat). Its result is a notification or a problem. Actions send
-both, except that an action set to **On resolve**, which sends only when a problem resolves, never
-gets a notification.
+(too few, such as a missing heartbeat). Its result is a notification or a problem.
+
+Log alerts go only to actions whose conditions name Log: a **Monitor type** condition with = or IN
+that includes Log lines, or a **Monitor** condition with = or IN that names the Log monitor. An
+action with no conditions, or only Severity or Event type conditions, never gets one, so actions
+set up before Log monitors existed keep getting exactly what they got before. An action with a
+channel, channel group or channel tag condition never gets one either. Of the actions that name
+Log, one set to **On resolve**, which sends only when a problem resolves, never gets a
+notification.
 
 A notification is a one-off entry in the **Notifications** tab. It can't be acknowledged or
 resolved. With **Each occurrence**, every matching line gets its own notification, up to 100 per
 monitor on each node in each collector interval, and one summary notification covers the rest.
+With **At least** or **At most**, a notification is sent when the condition becomes true, and
+again only after it has been false. Saving or enabling the monitor starts that over.
 
 A problem stays open in the Problems tab until it clears the way the editor's **Clears** setting
 says: **When the condition goes away** (the default), **When a person resolves it**, or **After a
@@ -94,9 +102,14 @@ access failed`. Channel scripts log under logger names such as `transformer`, `f
 `logger.error(...)` can be watched.
 
 On each node, Sentinel adds a Log4j appender, a hook that receives every line the engine logs (log
-capture, on the Dashboard). It copies each line that passes some Log monitor's level and logger
-checks into a queue and returns. One Sentinel thread per node, the matcher, runs the patterns. Each
-line's pattern checks stop after 20 ms in total and count as no match. The queue has room for 1,000
+capture, on the Dashboard), with the engine's shipped log4j configuration. A custom configuration can
+change that: asynchronous loggers hand lines over late, so a window can be judged before they arrive;
+a logger with additivity turned off never passes its lines to the hook; and a logger with appenders
+of its own writes to them before the hook sees the line. It gets each line before the engine's own appenders write it to the
+console and mirth.log, so a console that blocks doesn't delay them. It copies each line that
+passes some Log monitor's level and logger checks into a queue and returns. One Sentinel thread per
+node, the matcher, runs the patterns. Each
+monitor's pattern check on a line stops after 20 ms and counts as no match. The queue has room for 1,000
 lines by default (**Log queue capacity** in Settings, 100 to 10,000). When it is full, new lines are
 dropped and counted. For the node serving the page, the Dashboard shows how full the queue is, how
 many lines were dropped, and whether log capture is counting. When it isn't, the Dashboard says why.
@@ -105,24 +118,46 @@ Prometheus has the same numbers as `sentinel_log_*`.
 Every collector interval (set in Settings), each node writes one count row per Log monitor to
 `sentinel_match_sample`, zero counts included. A node marks a row incomplete
 when lines may have gone uncounted: lines were dropped, a pattern check hit its time limit, log
-capture was not attached, or the node restarted. An incomplete count can only be too low, so it can
+capture was not attached, or the node restarted. A missed line can be anywhere from the node's
+previous row up to the moment the incomplete row was written, so every window that overlaps that
+time is incomplete. An incomplete count can only be too low, so it can
 still fire an "at least" monitor or clear an "at most" problem. It can't clear an "at least" problem
 or fire an "at most" monitor. If the engine database can't be written, the counts wait in memory and
 are written once it can.
 
+A count row covers only the lines checked by the time it is written. A line still waiting to be
+checked goes in a later row, and no window ends after it.
+
 Each count row also keeps how many lines matched in each second, so a window's edges are exact to
 the second: a line logged before the window starts doesn't count, even when its count row was
 written late. If the engine database can't be written for so long that one row's lines fall in
-more than 3,600 different seconds, that row keeps only its line count, and a window that starts
-within the period that row covers is incomplete.
+more than 3,600 different seconds, that row keeps only its line count. Its lines then all count in
+one second, the one the row's counting had reached when it was written, so an "at least" monitor
+can still fire, late. Every window that overlaps the time from the node's previous row to the moment
+this row's counts were taken, or through the second after the one its lines count in if that is
+later, is incomplete.
 
-A 10-minute window covers the latest 10 minutes that have been counted. Each count row is written
-up to one collector interval after its lines were logged, so a window ends at the newest written
-rows, which can be up to one collector interval before the evaluation. A line logged just before an
-evaluation is counted at a later evaluation.
+Each count row is written up to one collector interval after its lines were logged, so the newest
+counted second can be up to one collector interval before the evaluation, and a line logged just
+before an evaluation is counted at a later one. Each evaluation checks every 10-minute window that
+ends after the last one it checked, up to the newest counted second, one ending at each second.
+That is one window for each second counted since the previous evaluation, however long ago that
+was, so every counted line is in a window that is checked, and no window is checked twice. "At least 5" is true
+if any of them had 5 lines, and "at most 0" is true if any of them had none and was counted in
+full. The Matches panel shows which 10 minutes decided it and how many lines were counted since
+the previous check, and the alert message reads like "5 matching log lines in 600s, within the last
+629s (at least 5)". Catching up after a long pause reaches back no further than the raw-sample
+retention.
 
-A window is also incomplete until count rows cover all of it with no gap longer than two collector
-intervals, and while a node's newest row is more than two collector intervals old. An incomplete
+When nothing new has been counted since the previous evaluation, as when evaluations run more often
+than the collector interval, the evaluation checks nothing. It doesn't count toward the minimum
+consecutive breaches, send a notification or clear a problem by its condition. An open problem still
+gets its repeats and escalation, and one set to clear after a set time still clears on time.
+
+A window is also incomplete until count rows cover all of it with no two rows written more than two
+collector intervals apart, and while a node's newest row was written more than two collector
+intervals ago. A row that a slow matcher held back says when it was written, so a backlog delays
+the windows but doesn't stop them being checked. An incomplete
 window works as described above. So a monitor that was just saved or enabled can't fire an "at
 most" condition until it has counted for a full window.
 
@@ -136,12 +171,11 @@ A Log monitor watches no channel:
 - Only users with Manage Monitoring and no channel restrictions can create, change, enable, disable,
   delete or import Log monitors. Users with channel restrictions don't see Log monitors, their
   problems and notifications, or the log capture status on the Dashboard. Their exports leave Log
-  monitors out, and they can't manage actions that can receive Log alerts (see
+  monitors out, and they can't create, change, delete or import an action that names Log (see
   [Permissions](#permissions)).
 - Channel, channel group and channel tag action conditions never match them, whatever the operator.
-  An action gets them through a **Monitor type** (Log lines) or **Monitor** condition, or by having
-  no channel conditions. If such an action escalates, the action it escalates to gets the Log
-  problems too.
+  An escalation passes a Log problem on only to an action that names Log too; the chain stops
+  before any other.
 - Schedules cover them only when scoped to all channels, and only another Log monitor can suppress
   one.
 - A saved monitor can't change between Channel and Log.
@@ -177,7 +211,9 @@ in an email subject, where line breaks and other control characters become space
 
 **Problems**
 - Problem list with server-side filtering/paging, bulk acknowledge, and a detail pane with the
-  captured value and dispatched-action log.
+  captured value and dispatched-action log. When a refresh of an open Log problem's detail fails,
+  the pane keeps its other fields but drops the matched lines and the acknowledge and resolve
+  buttons.
 - A **Notifications** tab lists the notifications of Log monitors, newest first, filtered by
   monitor and date. Each opens to its matched lines and the actions it was sent to.
 - Acknowledge and manual resolve, each confirmed in a single dialog with an optional comment;
@@ -202,12 +238,15 @@ in an email subject, where line breaks and other control characters become space
   dispatch-log commit can cause a duplicate on retry.
 - **Storm control**: a per-action notification ceiling over a rolling window, past which individual
   sends are held and one rollup notification names the affected channels; plus flap detection, so a
-  trigger bouncing between problem and OK notifies once and then goes quiet until it settles.
+  trigger bouncing between problem and OK notifies once and then goes quiet until it settles. Log
+  notifications follow the same storm rule as problems: one held past the ceiling is sent on its own
+  once the ceiling clears, so a recipient can get it in the rollup and again on its own afterwards.
 - **Escalation chains**: a problem still open after N seconds routes to a different action — a
   wider audience — with cycle and hop-count guards. Acknowledged problems never escalate.
 - Condition-based routing: severity (including `>=` thresholds), monitor type, **specific
   monitors** (multi-select), channel, channel group, **channel tag**, and event type — rows are
-  ANDed; an action with no conditions fires for everything its mode covers.
+  ANDed; an action with no conditions fires for every channel alert its mode covers. Log alerts go
+  only to actions that name Log (see [Log monitors](#log-monitors-watch-the-engine-log)).
 - Repeat notifications per action (`repeat interval` + optional `max repeats`), paced through the
   dispatch log so repeat state survives server restarts.
 - Drag-and-drop template tokens (`${monitorName}`, `${channelName}`, `${severity}`, `${status}`,
@@ -456,11 +495,17 @@ channel-scoped monitoring view and should be assigned accordingly.
 For users with channel restrictions, Manage Monitoring doesn't cover Log monitors or their alerts
 (a Log monitor's problems and notifications). They can't create, change, enable, disable, delete or
 import Log monitors, and their exports leave Log monitors out. They can't create, change (including
-enabling or disabling), delete or import an action that can receive Log alerts. An action can
-receive Log alerts if its conditions let a Log monitor through (an action with no conditions does),
-or if another action that can receive Log alerts escalates to it. Restricted users can still manage
-an action with a channel, channel group or channel tag condition, unless another action that can
-receive Log alerts escalates to it.
+enabling or disabling), delete or import an action that names Log: one with a Monitor type
+condition (= or IN) that includes Log lines, or a Monitor condition (= or IN) that names a Log
+monitor or a monitor id that doesn't exist yet. Only such an action can receive Log alerts. An
+action with a channel, channel group or channel tag condition never receives one, so it can name Log
+beside that condition and still be saved. In
+their imports, every entry that is, names or would replace a Log monitor or such an action, or that
+names a monitor the server doesn't have, is skipped with one reason, and the other entries import.
+A Log monitor's id answers them as if no monitor had it. Every
+other action works for them as it did in 1.2.2, catch-all actions included. This limits who can set
+up an action that receives Log alerts. It doesn't hide one: anyone who can view actions can read it,
+with the fields stored as secrets masked, as for every action.
 
 Without an authorization plugin installed, the engine permits everything.
 

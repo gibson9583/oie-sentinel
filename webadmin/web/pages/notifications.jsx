@@ -11,12 +11,14 @@ import { platform } from '@oie/web-shell';
 import { getNotifications, getProblem, listMonitors, getCoreChannels } from '../api.js';
 import {
     useApi, SeverityChip, MONITOR_TYPE_META, fmtTime, fmtAgo, monitorKind, isLogAlert, LOG_LABEL,
+    dispatchOutcome, viewIsActive,
 } from '../ui.jsx';
 import { MatchesPanel, matchDetailsOf } from './matches-panel.jsx';
 
 const React = platform.React;
 
 const PAGE_SIZE = 25;
+const POLL_MS = 30000;
 const NO_FILTERS = { monitorId: '', from: '', to: '' };
 const HELD_BACK = 'Held back from actions by a schedule, a Suppressed by monitor, or the monitor being disabled.';
 
@@ -47,15 +49,7 @@ function labelOf(item, channelNames) {
     return isLogAlert(item) ? LOG_LABEL : (channelNames[item.channelId] || item.channelId || '—');
 }
 
-/** Enter or Space on a focused row opens it, as a click does. */
-function openOnKey(e, open) {
-    if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        open();
-    }
-}
-
-/** The list: time, monitor, label, message and whether it was held back. Rows open by click or keyboard. */
+/** The list: time, monitor, label, message and whether it was held back. A row opens by click, or by its time's button. */
 function NotificationTable({ items, monitorNames, channelNames, onOpen }) {
     return (
         <table className="dt">
@@ -64,11 +58,16 @@ function NotificationTable({ items, monitorNames, channelNames, onOpen }) {
             </thead>
             <tbody>
                 {items.map((n) => (
-                    <tr key={n.id} className="sn-row-link" tabIndex={0} title="Show details" role="button"
-                        aria-label={`Show details of the notification at ${fmtTime(n.openedTime)} from `
-                            + `${monitorNames[n.monitorId] || `monitor #${n.monitorId}`}`}
-                        onClick={() => onOpen(n)} onKeyDown={(e) => openOnKey(e, () => onOpen(n))}>
-                        <td title={fmtAgo(n.openedTime)}>{fmtTime(n.openedTime)}</td>
+                    <tr key={n.id} className="sn-row-link" title="Show details" onClick={() => onOpen(n)}>
+                        <td title={fmtAgo(n.openedTime)}>
+                            {/* The row's keyboard action: a button keeps the row and its cells in the table. */}
+                            <button type="button" className="sn-cell-link"
+                                aria-label={`Show details of the notification at ${fmtTime(n.openedTime)} from `
+                                    + `${monitorNames[n.monitorId] || `monitor #${n.monitorId}`}`}
+                                onClick={(e) => { e.stopPropagation(); onOpen(n); }}>
+                                {fmtTime(n.openedTime)}
+                            </button>
+                        </td>
                         <td>{monitorNames[n.monitorId] || `#${n.monitorId}`}</td>
                         <td>{labelOf(n, channelNames)}</td>
                         <td style={{ overflowWrap: 'anywhere' }}>{n.message || ''}</td>
@@ -136,14 +135,17 @@ function NotificationBody({ event, detail, label, matchesNote }) {
                         <table className="dt">
                             <thead><tr><th>Time</th><th>Action</th><th>Result</th><th>Error</th></tr></thead>
                             <tbody>
-                                {dispatches.map((x, i) => (
-                                    <tr key={x.id != null ? x.id : i}>
-                                        <td>{fmtTime(x.dispatchTime)}</td>
-                                        <td className="mono">{x.actionId != null ? `#${x.actionId}` : '—'}</td>
-                                        <td>{x.success ? 'Sent' : 'Failed'}</td>
-                                        <td>{x.errorMessage || ''}</td>
-                                    </tr>
-                                ))}
+                                {dispatches.map((x, i) => {
+                                    const out = dispatchOutcome(x);
+                                    return (
+                                        <tr key={x.id != null ? x.id : i}>
+                                            <td>{fmtTime(x.dispatchTime)}</td>
+                                            <td className="mono">{x.actionId != null ? `#${x.actionId}` : '—'}</td>
+                                            <td>{out.result}</td>
+                                            <td>{out.detail}</td>
+                                        </tr>
+                                    );
+                                })}
                             </tbody>
                         </table>
                     )}
@@ -155,12 +157,19 @@ function NotificationBody({ event, detail, label, matchesNote }) {
 
 function NotificationDetail({ item, label, onBack }) {
     const detail = useApi(() => getProblem(item.id), [item.id]);
-    const loaded = detail.data && detail.data.event;
-    const ev = loaded || item;
-    // Matched lines come only from this detail read, which applies the access
-    // and include-matches rules now; the list row may predate a change to either.
+    // Re-read every 30 seconds, as the Problems detail does, so access changes show up here too.
+    React.useEffect(() => {
+        const id = setInterval(() => { if (viewIsActive()) detail.refresh(); }, POLL_MS);
+        return () => clearInterval(id);
+    }, [detail.refresh]);
+    const loaded = detail.data && detail.data.event && !detail.error ? detail.data.event : null;
+    const ev = (detail.data && detail.data.event) || item;
+    // Matched lines come only from a successful current read, which applies the
+    // access and include-matches rules now; the list row may predate a change to either.
     const matchesNote = loaded ? null
-        : detail.error ? 'Matched lines are not shown because the notification could not be loaded.'
+        : detail.error ? (detail.data
+            ? 'Matched lines are not shown because the notification could not be refreshed.'
+            : 'Matched lines are not shown because the notification could not be loaded.')
             : 'Loading matched lines…';
     return (
         <div className="sn-notification-detail">
@@ -174,7 +183,8 @@ function NotificationDetail({ item, label, onBack }) {
             {detail.error ? (
                 <div className="sn-hint" style={{ marginBottom: 8 }}>
                     <span className="text-err">Could not load the notification.</span> {detail.error}{' '}
-                    <button className="btn btn-sm" onClick={detail.reload}>Retry</button>
+                    <button className="btn btn-sm" aria-label="Retry loading the notification"
+                        onClick={detail.reload}>Retry</button>
                 </div>
             ) : null}
             <NotificationBody event={ev} detail={detail.data} label={label} matchesNote={matchesNote} />
@@ -186,7 +196,9 @@ export function NotificationsPage() {
     const [filters, setFilters] = React.useState(NO_FILTERS);
     const [page, setPage] = React.useState(0);
     const [selected, setSelected] = React.useState(null);
-    const list = useApi(() => getNotifications(notificationParams(filters, page)), [filters, page]);
+    const params = notificationParams(filters, page);
+    const requested = JSON.stringify(params);
+    const list = useApi(() => getNotifications(params).then((result) => ({ requested, result })), [filters, page]);
     const monitorsApi = useApi(listMonitors, []);
     const channelsApi = useApi(getCoreChannels, []);
 
@@ -197,8 +209,12 @@ export function NotificationsPage() {
     const channelNames = {};
     (Array.isArray(channelsApi.data) ? channelsApi.data : []).forEach((c) => { channelNames[c.channelId] = c.name; });
 
-    const items = list.data && Array.isArray(list.data.items) ? list.data.items : [];
-    const total = list.data && typeof list.data.total === 'number' ? list.data.total : items.length;
+    /* Rows only from the answer for the current filters and page: a change
+       that is pending or failed must not leave the previous rows to click
+       under the new filter. A refresh of the same filters keeps them. */
+    const answer = !list.error && list.data && list.data.requested === requested ? list.data.result : null;
+    const items = answer && Array.isArray(answer.items) ? answer.items : [];
+    const total = answer && typeof answer.total === 'number' ? answer.total : items.length;
     const set = (key, value) => { setFilters((f) => ({ ...f, [key]: value })); setPage(0); };
 
     return (
@@ -209,7 +225,7 @@ export function NotificationsPage() {
             ) : null}
             <div style={{ display: selected ? 'none' : undefined }}>
                 <div className="sn-filterbar">
-                    <select value={filters.monitorId} onChange={(e) => set('monitorId', e.target.value)}>
+                    <select aria-label="Monitor" value={filters.monitorId} onChange={(e) => set('monitorId', e.target.value)}>
                         <option value="">All monitors</option>
                         {monitors.map((m) => <option key={m.id} value={String(m.id)}>{m.name}</option>)}
                     </select>
@@ -230,11 +246,12 @@ export function NotificationsPage() {
                     <div className="panel mb-3"><div className="panel-body">
                         <span className="text-err">Could not load notifications.</span>{' '}
                         <span className="text-text-dim">{list.error}</span>{' '}
-                        <button className="btn btn-sm" onClick={list.reload}>Retry</button>
+                        <button className="btn btn-sm" aria-label="Retry loading notifications"
+                            onClick={list.reload}>Retry</button>
                     </div></div>
                 ) : null}
-                {!list.data && !list.error ? <div className="sn-empty">Loading notifications…</div> : null}
-                {list.data && items.length === 0 ? (
+                {!answer && !list.error ? <div className="sn-empty">Loading notifications…</div> : null}
+                {answer && items.length === 0 ? (
                     <div className="sn-empty">No notifications match the current filters.</div>
                 ) : null}
                 {items.length ? (
@@ -243,7 +260,7 @@ export function NotificationsPage() {
                             onOpen={setSelected} />
                     </div></div>
                 ) : null}
-                {list.data ? (
+                {answer ? (
                     <div className="flex items-center gap-2" style={{ marginTop: 8 }}>
                         <button className="btn btn-sm" disabled={list.loading || page === 0}
                             onClick={() => setPage(page - 1)}>‹ Prev</button>

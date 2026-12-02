@@ -7,6 +7,7 @@ package org.openintegrationengine.plugins.sentinel.server.service;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -140,6 +141,23 @@ public final class SentinelAuditLog {
         dispatchActionEvent(userId, "Deleted Sentinel action", action);
     }
 
+    /** Records that the action an action escalated to was deleted, which ended that escalation. */
+    public static void actionEscalationTargetDeleted(int userId, Action source, Action deleted) {
+        dispatchActionEvent(userId, "Deleted the escalation target of a Sentinel action", source,
+                Map.of("Deleted Escalation Target", valueOrUnknown(deleted.getName()),
+                        "Deleted Escalation Target ID", String.valueOf(deleted.getId())));
+    }
+
+    /**
+     * Records that monitor ids were removed from an action's conditions
+     * because those monitors were deleted; user 0 when the plugin did it at
+     * start.
+     */
+    public static void actionMonitorReferencesRemoved(int userId, Action action, Set<Integer> monitorIds) {
+        dispatchActionEvent(userId, "Removed deleted monitors from Sentinel action conditions", action,
+                Map.of("Removed Monitor IDs", monitorIds.toString()));
+    }
+
     /**
      * Shared body for the action verbs. Only identity/shape fields are
      * recorded — never the config JSON, which can carry an SNS secret. The
@@ -147,6 +165,11 @@ public final class SentinelAuditLog {
      * already this log's what-happened phrase key.
      */
     private static void dispatchActionEvent(int userId, String actionPhrase, Action action) {
+        dispatchActionEvent(userId, actionPhrase, action, Map.of());
+    }
+
+    private static void dispatchActionEvent(int userId, String actionPhrase, Action action,
+            Map<String, String> extra) {
         try {
             Map<String, String> attributes = new LinkedHashMap<>();
             attributes.put("Action", actionPhrase);
@@ -159,6 +182,7 @@ public final class SentinelAuditLog {
                 attributes.put("Operation Mode", action.getOperationMode().name());
             }
             attributes.put("Enabled", String.valueOf(action.isEnabled()));
+            attributes.putAll(extra);
             dispatch(userId, attributes);
         } catch (Exception e) {
             log.warn("Failed to audit '{}' for action {}", actionPhrase, action.getId(), e);

@@ -82,3 +82,55 @@ export function mount(mod, component, props) {
         try { return nodes(component(props)); } finally { React.useState = original; }
     };
 }
+
+/**
+ * Runs a component with working hooks (state, refs, effects with their
+ * cleanups, memoised callbacks) over the bundle's React stand-in, so a test can
+ * let useApi fetch, fire a poll and render again. render() renders, then runs the
+ * effects whose dependencies changed; unmount() runs every cleanup. State
+ * changes show in the next render() after `await settle()`.
+ */
+export function mountHooks(mod, component) {
+    const React = mod.platform.React;
+    const slots = [];
+    const same = (a, b) => a && b && a.length === b.length && a.every((x, j) => Object.is(x, b[j]));
+    const names = ['useState', 'useRef', 'useEffect', 'useCallback', 'useMemo'];
+    const originals = Object.fromEntries(names.map((n) => [n, React[n]]));
+    return {
+        render(props) {
+            let i = 0;
+            const commits = [];
+            React.useState = (init) => {
+                const k = i++;
+                if (!slots[k]) {
+                    slots[k] = { v: typeof init === 'function' ? init() : init };
+                    slots[k].set = (v) => { slots[k].v = typeof v === 'function' ? v(slots[k].v) : v; };
+                }
+                return [slots[k].v, slots[k].set];
+            };
+            React.useRef = (init) => { const k = i++; return slots[k] || (slots[k] = { current: init === undefined ? null : init }); };
+            React.useEffect = (fn, deps) => {
+                const k = i++;
+                const s = slots[k] || (slots[k] = { ran: false });
+                if (!s.ran || !deps || !same(deps, s.deps)) {
+                    commits.push(() => { if (s.cleanup) s.cleanup(); s.cleanup = fn(); s.deps = deps; s.ran = true; });
+                }
+            };
+            const memo = (fn, deps, call) => {
+                const k = i++;
+                if (!slots[k] || !same(deps, slots[k].deps)) slots[k] = { deps, value: call ? fn() : fn };
+                return slots[k].value;
+            };
+            React.useCallback = (fn, deps) => memo(fn, deps, false);
+            React.useMemo = (fn, deps) => memo(fn, deps, true);
+            let tree;
+            try { tree = component(props); } finally { Object.assign(React, originals); }
+            commits.forEach((c) => c());
+            return deep(tree);
+        },
+        unmount() { slots.forEach((s) => { if (s && s.cleanup) { s.cleanup(); s.cleanup = null; } }); },
+    };
+}
+
+/** Lets pending promises and zero-delay timers finish. */
+export const settle = () => new Promise((resolve) => setTimeout(resolve, 5));

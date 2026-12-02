@@ -68,9 +68,10 @@ const SENTINEL_CSS = `
 /* Empty state for lists. */
 .sn-view .sn-empty { color: var(--text-dim); padding: 18px 0; text-align: center; }
 
-/* A table row that opens a detail, by click or by Enter/Space once focused. */
+/* A table row that opens a detail by click; its first cell's button opens it from the keyboard. */
 .sn-view .sn-row-link { cursor: pointer; }
-.sn-view .sn-row-link:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; box-shadow: inset 0 0 0 2px var(--accent); }
+.sn-view .sn-cell-link { background: none; border: 0; padding: 0; color: inherit; font: inherit; cursor: pointer; text-align: left; }
+.sn-view .sn-cell-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* Open-problem row tint (Problems / Recent problems tables). */
 .sn-view table.dt tbody tr.sn-problem,

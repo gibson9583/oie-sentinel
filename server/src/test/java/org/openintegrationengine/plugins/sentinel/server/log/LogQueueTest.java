@@ -18,6 +18,7 @@ import java.util.concurrent.TimeUnit;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.impl.Log4jLogEvent;
+import org.apache.logging.log4j.message.Message;
 import org.apache.logging.log4j.message.SimpleMessage;
 import org.junit.jupiter.api.Test;
 
@@ -43,6 +44,45 @@ class LogQueueTest {
             messages.add(line.message());
         }
         return messages;
+    }
+
+    /**
+     * Formatting a line's message happens after the line is accepted, and
+     * can take a while. The flush must see the line as pending meanwhile, so
+     * it covers no further than the line's time.
+     */
+    @Test
+    void aLineIsPendingFromTheMomentItIsAcceptedNotOnlyOnceCopied() throws Exception {
+        LogQueue queue = new LogQueue(10);
+        queue.setGate(List.of(matcher("{}")));
+        CountDownLatch formatting = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Message slow = new SimpleMessage("slow") {
+            @Override
+            public String getFormattedMessage() {
+                formatting.countDown();
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return "slow";
+            }
+        };
+        LogEvent event = Log4jLogEvent.newBuilder().setLevel(Level.ERROR).setLoggerName("x").setMessage(slow)
+                .setTimeMillis(1_000L).build();
+        ExecutorService logging = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> offered = logging.submit(() -> queue.offer(event));
+            formatting.await(5, TimeUnit.SECONDS);
+            assertEquals(1_000L, queue.oldestPendingMillis(), "pending while its message is formatted");
+            release.countDown();
+            offered.get(5, TimeUnit.SECONDS);
+            assertEquals(1_000L, queue.oldestPendingMillis(), "and once queued");
+        } finally {
+            release.countDown();
+            logging.shutdownNow();
+        }
     }
 
     @Test

@@ -569,6 +569,9 @@ class ActionEscalationImportTest {
                 put(i.getArgument(0)); writes++; return null;
             });
             monitors.when(MonitorService::list).thenAnswer(i -> monitorRows);
+            // An action save refuses a monitor id no monitor has.
+            monitorRepository.when(() -> MonitorRepository.getMonitor(anyInt())).thenAnswer(i -> monitorRows.stream()
+                    .filter(m -> m.getId().equals(i.getArgument(0))).findFirst().orElse(null));
         }
         void put(Action action) { rows.put(action.getId(), action); }
         Action named(String name) { return rows.values().stream().filter(a -> name.equals(a.getName())).findFirst().orElse(null); }

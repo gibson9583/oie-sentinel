@@ -144,12 +144,29 @@ class LogSubjectAlertTest {
                 "a channel subject without an id is not the Log subject; its behavior is unchanged");
     }
 
+    /** A Log alert reaches only an action whose conditions name Log: Monitor type = or IN Log lines, or the monitor. */
     @Test
-    void anActionReachesLogAlertsThroughMonitorTypeOrMonitor() {
+    void anActionReachesLogAlertsOnlyByNamingLog() {
         assertTrue(ActionConditionMatcher.matches(action("MONITOR_TYPE", "=", "\"LOG_EVENTS\""), logPayload()));
+        assertTrue(ActionConditionMatcher.matches(action("MONITOR_TYPE", "IN", "[\"INACTIVITY\",\"LOG_EVENTS\"]"),
+                logPayload()));
         assertTrue(ActionConditionMatcher.matches(action("MONITOR", "IN", "[\"8\"]"), logPayload()));
-        assertTrue(ActionConditionMatcher.matches(null, logPayload()));
+        assertTrue(ActionConditionMatcher.matches(action("MONITOR", "=", "\"8\""), logPayload()));
         assertFalse(ActionConditionMatcher.matches(action("MONITOR_TYPE", "=", "\"LOG_EVENTS\""), channelPayload()));
+
+        // Actions from before Log monitors existed: no conditions, Severity only, a Monitor type or Monitor that
+        // isn't Log, != rows and Event type only. None of them gets a Log alert.
+        assertFalse(ActionConditionMatcher.matches(null, logPayload()));
+        assertFalse(ActionConditionMatcher.matches(action(OperationMode.BOTH, "[]"), logPayload()));
+        assertFalse(ActionConditionMatcher.matches(action("SEVERITY", ">=", "\"INFORMATION\""), logPayload()));
+        assertFalse(ActionConditionMatcher.matches(action("MONITOR_TYPE", "!=", "\"INACTIVITY\""), logPayload()));
+        assertFalse(ActionConditionMatcher.matches(action("MONITOR_TYPE", "=", "\"INACTIVITY\""), logPayload()));
+        assertFalse(ActionConditionMatcher.matches(action("MONITOR", "!=", "\"7\""), logPayload()));
+        assertFalse(ActionConditionMatcher.matches(action("EVENT_TYPE", "=", "\"PROBLEM\""), logPayload()));
+        assertTrue(ActionConditionMatcher.matches(null, channelPayload()), "channel alerts reach them as before");
+        assertFalse(ActionConditionMatcher.matches(action(OperationMode.BOTH, "[{\"field\":\"MONITOR_TYPE\","
+                + "\"operator\":\"=\",\"value\":\"LOG_EVENTS\"},{\"field\":\"CHANNEL_TAG\",\"operator\":\"!=\","
+                + "\"value\":\"t\"}]"), logPayload()), "a channel row still keeps Log alerts out");
     }
 
     @Test
@@ -179,7 +196,8 @@ class LogSubjectAlertTest {
         }
         logs.when(() -> ActionDispatchLogRepository.listActionDispatchLogsInRange(any(), any())).thenReturn(rows);
 
-        AlertStormControl.CeilingVerdict verdict = AlertStormControl.ceilingVerdict(action(OperationMode.BOTH, null), NOW);
+        AlertStormControl.CeilingVerdict verdict = AlertStormControl.ceilingVerdict(action(OperationMode.BOTH, BOTH_KINDS),
+                NOW);
         assertEquals(AlertStormControl.CeilingOutcome.ROLLUP, verdict.outcome());
         assertEquals(List.of("name:" + CHANNEL_A, "name:" + CHANNEL_B, "Log"), verdict.channels());
         assertTrue(AlertStormControl.rollupMessage(verdict).endsWith("3 channel(s) affected: name:" + CHANNEL_A
@@ -191,7 +209,10 @@ class LogSubjectAlertTest {
         event(CHANNEL_A, 60, AlertKind.PROBLEM, AlertStatus.PROBLEM);
         event(null, 70, AlertKind.PROBLEM, AlertStatus.PROBLEM);
         assertEquals(List.of("name:" + CHANNEL_A, "Log"),
-                RollupRecipients.channels(action(OperationMode.BOTH, null), NOW.minusSeconds(600), NOW));
+                RollupRecipients.channels(action(OperationMode.BOTH, BOTH_KINDS), NOW.minusSeconds(600), NOW));
+        assertEquals(List.of("name:" + CHANNEL_A),
+                RollupRecipients.channels(action(OperationMode.BOTH, null), NOW.minusSeconds(600), NOW),
+                "no conditions: never a Log alert");
         String notB = "[{\"field\":\"CHANNEL\",\"operator\":\"!=\",\"value\":\"" + CHANNEL_B + "\"}]";
         assertEquals(List.of("name:" + CHANNEL_A),
                 RollupRecipients.channels(action(OperationMode.BOTH, notB), NOW.minusSeconds(600), NOW),
@@ -202,17 +223,17 @@ class LogSubjectAlertTest {
     void aRecipientsRollupCountsANotificationAsAnOpenedEdge() {
         event(null, 70, AlertKind.NOTIFICATION, AlertStatus.RESOLVED);
         for (OperationMode opened : List.of(OperationMode.ON_PROBLEM, OperationMode.BOTH)) {
-            assertEquals(List.of("Log"), RollupRecipients.channels(action(opened, null), NOW.minusSeconds(600), NOW),
+            assertEquals(List.of("Log"), RollupRecipients.channels(action(opened, NAMES_LOG), NOW.minusSeconds(600), NOW),
                     opened.name());
         }
-        assertEquals(List.of(), RollupRecipients.channels(action(OperationMode.ON_RESOLVE, null),
+        assertEquals(List.of(), RollupRecipients.channels(action(OperationMode.ON_RESOLVE, NAMES_LOG),
                 NOW.minusSeconds(600), NOW));
 
         recent.clear();
         event(null, 70, AlertKind.PROBLEM, AlertStatus.RESOLVED);
-        assertEquals(List.of("Log"), RollupRecipients.channels(action(OperationMode.ON_RESOLVE, null),
+        assertEquals(List.of("Log"), RollupRecipients.channels(action(OperationMode.ON_RESOLVE, NAMES_LOG),
                 NOW.minusSeconds(600), NOW), "control: a resolved problem is a resolution edge");
-        assertEquals(List.of(), RollupRecipients.channels(action(OperationMode.ON_PROBLEM, null),
+        assertEquals(List.of(), RollupRecipients.channels(action(OperationMode.ON_PROBLEM, NAMES_LOG),
                 NOW.minusSeconds(600), NOW));
     }
 
@@ -295,6 +316,12 @@ class LogSubjectAlertTest {
         monitor.setMonitorType(type);
         return monitor;
     }
+
+    /** Names Log; the Log alerts' only way in. */
+    private static final String NAMES_LOG = "[{\"field\":\"MONITOR_TYPE\",\"operator\":\"=\",\"value\":\"LOG_EVENTS\"}]";
+    /** Names both monitor types the tests use, so channel and Log alerts both reach it. */
+    private static final String BOTH_KINDS =
+            "[{\"field\":\"MONITOR_TYPE\",\"operator\":\"IN\",\"value\":[\"INACTIVITY\",\"LOG_EVENTS\"]}]";
 
     private static Action action(String field, String operator, String valueJson) {
         return action(OperationMode.BOTH, "[{\"field\":\"" + field + "\",\"operator\":\"" + operator

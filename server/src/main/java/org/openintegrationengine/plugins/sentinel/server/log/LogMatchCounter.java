@@ -29,7 +29,11 @@ import org.openintegrationengine.plugins.sentinel.shared.model.MonitorType;
  * monitor's tally carries over from one array to the next, so a line matched
  * against the old array still lands in the right count. A saved monitor
  * starts a new tally instead: what its old definition matched is dropped, as
- * the evaluator leaves out rows written before the save.</p>
+ * the evaluator leaves out rows written before the save. A line logged
+ * before the save, still queued when the new definition is loaded, isn't
+ * counted by it either. A new tally's first count is incomplete: lines the
+ * old definition checked after the save, or lines logged before the monitor
+ * was loaded at all, are in no count.</p>
  */
 public final class LogMatchCounter {
 
@@ -90,7 +94,12 @@ public final class LogMatchCounter {
     public record MatchedLine(long timeMillis, String level, String logger, String message) {
 
         static MatchedLine of(LogQueue.Line line, boolean withText) {
-            return new MatchedLine(line.timeMillis(), line.level().name(), sample(line.logger()),
+            return of(line, withText, line.timeMillis());
+        }
+
+        /** @param at the time the line counts at: its own, or a later one a row already covered */
+        static MatchedLine of(LogQueue.Line line, boolean withText, long at) {
+            return new MatchedLine(at, line.level().name(), sample(line.logger()),
                     withText ? sample(line.text()) : "");
         }
 
@@ -101,6 +110,8 @@ public final class LogMatchCounter {
 
     private final LongAdder internalErrors = new LongAdder();
     private volatile Entry[] entries = new Entry[0];
+    /** The latest time a written row has said this node counted through; see {@link #cover}. */
+    private volatile long coveredMillis = Long.MIN_VALUE;
 
     /** How many matched lines a monitor keeps per flush. */
     static int samplesToKeep(LogEventsConfig config) {
@@ -112,17 +123,18 @@ public final class LogMatchCounter {
     /** Counts one line against every monitor it matches. */
     void record(LogQueue.Line line) {
         String text = null;
-        long deadline = 0L;
         for (Entry entry : entries) {
             try {
-                if (!entry.matcher.accepts(line.level(), line.logger())) {
+                if (line.timeMillis() < entry.countsFromMillis || !entry.matcher.accepts(line.level(), line.logger())) {
                     continue;
                 }
                 if (entry.matcher.hasPattern()) {
                     if (text == null) {
                         text = line.text();
-                        deadline = System.nanoTime() + LogMatcher.TIME_LIMIT_NANOS;
                     }
+                    // Each monitor's pattern gets its own time limit on the line, so one slow pattern
+                    // never takes another monitor's time and marks its row incomplete.
+                    long deadline = System.nanoTime() + LogMatcher.TIME_LIMIT_NANOS;
                     LogMatcher.Result result = entry.matcher.find(text, System::nanoTime, deadline);
                     if (result == LogMatcher.Result.TIMED_OUT) {
                         entry.tally.timedOut();
@@ -138,12 +150,24 @@ public final class LogMatchCounter {
         }
     }
 
-    /** The one place a match is recorded. */
-    private static void matched(Entry entry, LogQueue.Line line) {
-        MatchedLine sample = entry.samples > 0 ? MatchedLine.of(line, true) : null;
-        MatchedLine occurrence = !entry.config.notifiesEachOccurrence() ? null
-                : sample != null ? sample : MatchedLine.of(line, entry.config.includeMatches());
-        entry.tally.add(sample, entry.samples, occurrence, line.timeMillis());
+    /**
+     * The one place a match is recorded. Its second is the line's own, or the
+     * time a row already said this node counted through when that is later:
+     * a line still on its way to Sentinel's appender at a flush lands in a
+     * later window rather than in one that has been judged.
+     */
+    private void matched(Entry entry, LogQueue.Line line) {
+        // Under the lock cover() and drain() take: a flush can't cover past
+        // this line and drain between the read and the add. The kept line
+        // carries the time it counts at, so its count and its matched line
+        // fall in the same window.
+        synchronized (this) {
+            long at = Math.max(line.timeMillis(), coveredMillis);
+            MatchedLine sample = entry.samples > 0 ? MatchedLine.of(line, true, at) : null;
+            MatchedLine occurrence = !entry.config.notifiesEachOccurrence() ? null
+                    : sample != null ? sample : MatchedLine.of(line, entry.config.includeMatches(), at);
+            entry.tally.add(sample, entry.samples, occurrence, at);
+        }
     }
 
     void internalError() {
@@ -151,6 +175,20 @@ public final class LogMatchCounter {
     }
 
     // ========== Flush job ==========
+
+    /**
+     * Records that a row is about to say this node counted every line logged
+     * before {@code millis}; lines recorded later count at no earlier time.
+     * Never moves back.
+     */
+    synchronized void cover(long millis) {
+        coveredMillis = Math.max(coveredMillis, millis);
+    }
+
+    /** @return the latest time passed to {@link #cover}, or {@link Long#MIN_VALUE} */
+    long covered() {
+        return coveredMillis;
+    }
 
     /**
      * Counts the enabled {@code LOG_EVENTS} monitors in this list from now on.
@@ -161,6 +199,19 @@ public final class LogMatchCounter {
      * @return the matchers now counted, for the queue's gate
      */
     public synchronized List<LogMatcher> refresh(List<Monitor> monitors) {
+        return refresh(monitors, Long.MIN_VALUE);
+    }
+
+    /**
+     * As {@link #refresh(List)}, where a new or changed definition counts
+     * only lines logged from the later of its save and {@code switchedMillis},
+     * when this node switched to it. A database that stores the save time
+     * rounded to the second (MySQL's DATETIME) can store it up to half a
+     * second before the save, and lines logged then belong to the old
+     * definition. The lines between the save and the switch are lost with
+     * the old tally, which is why a new tally's first count is incomplete.
+     */
+    public synchronized List<LogMatcher> refresh(List<Monitor> monitors, long switchedMillis) {
         Map<Integer, Entry> previous = new HashMap<>();
         for (Entry entry : entries) {
             previous.put(entry.monitorId, entry);
@@ -178,8 +229,11 @@ public final class LogMatchCounter {
                 if (config == null) {
                     continue;
                 }
-                entry = new Entry(monitor.getId(), monitor.getConfigJson(), monitor.getUpdatedTime(), config,
-                        LogMatcher.of(config), samplesToKeep(config), new Tally());
+                // Without a save time (a create and every save set one) every line counts.
+                long countsFrom = monitor.getUpdatedTime() == null ? Long.MIN_VALUE
+                        : Math.max(monitor.getUpdatedTime().toEpochMilli(), switchedMillis);
+                entry = new Entry(monitor.getId(), monitor.getConfigJson(), monitor.getUpdatedTime(), countsFrom,
+                        config, LogMatcher.of(config), samplesToKeep(config), Tally.firstCount());
             }
             next.put(entry.monitorId, entry);
         }
@@ -239,13 +293,26 @@ public final class LogMatchCounter {
     public synchronized void clear() {
         entries = new Entry[0];
         internalErrors.reset();
+        coveredMillis = Long.MIN_VALUE;
     }
 
-    private record Entry(int monitorId, String configJson, Instant savedTime, LogEventsConfig config,
-            LogMatcher matcher, int samples, Tally tally) {
+    /**
+     * {@code countsFromMillis} is the later of the save's time and when this
+     * node switched to the definition: a line logged before it belongs to the
+     * old definition.
+     */
+    private record Entry(int monitorId, String configJson, Instant savedTime, long countsFromMillis,
+            LogEventsConfig config, LogMatcher matcher, int samples, Tally tally) {
     }
 
     private static final class Tally {
+        /** A tally whose first count is incomplete; see the class comment. */
+        static Tally firstCount() {
+            Tally tally = new Tally();
+            tally.missed = true;
+            return tally;
+        }
+
         private long count;
         private long timedOut;
         private boolean missed;

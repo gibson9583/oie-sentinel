@@ -66,7 +66,7 @@ class LogPipelineLifecycleTest {
     }
 
     private long appenders() {
-        return LogEventAppenderTest.appendersNamedOurs(context);
+        return LogEventAppenderTest.sentinelHooks(context);
     }
 
     private static boolean matcherAlive() {

@@ -288,6 +288,11 @@ public class Action {
      * actions escalating to each other, so a chain walker needs its own visited
      * set or depth bound.</p>
      *
+     * <p>Deleting an action turns every escalation to it into the negative of
+     * its id. No action has a negative id, so the chain ends there even on a
+     * database that hands the deleted id to a new action, and the editor can
+     * still say the target was deleted.</p>
+     *
      * @return the id of the action to escalate to, or {@code null} for no
      *         escalation target; a non-null value is not a guarantee that the
      *         action still exists

@@ -57,7 +57,6 @@ import org.openintegrationengine.plugins.sentinel.shared.model.ChannelInfo;
 import org.openintegrationengine.plugins.sentinel.shared.model.MaintenanceWindow;
 import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
 import org.openintegrationengine.plugins.sentinel.shared.model.MonitorKind;
-import org.openintegrationengine.plugins.sentinel.shared.model.MonitorType;
 import org.openintegrationengine.plugins.sentinel.shared.model.PagedResult;
 import org.openintegrationengine.plugins.sentinel.shared.model.SentinelSettings;
 import org.openintegrationengine.plugins.sentinel.shared.model.UserInfo;
@@ -172,14 +171,15 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
     /**
      * {@inheritDoc}
      * <p>Parses the body as a Monitor and delegates to
-     * {@code MonitorService.create(Monitor, int)}.</p>
+     * {@code MonitorService.create(Monitor, int, boolean)}, which answers a Log
+     * suppressing monitor as a missing one for a caller with channel restrictions.</p>
      */
     @Override
     public String createMonitor(String monitorJson) {
         try {
             Monitor monitor = readBody(monitorJson, Monitor.class);
             requireUnrestrictedForLog(monitor);
-            return Json.write(MonitorService.create(monitor, getCurrentUserId()));
+            return Json.write(MonitorService.create(monitor, getCurrentUserId(), doesUserHaveChannelRestrictions()));
         } catch (Exception e) {
             throw translate("createMonitor", e);
         }
@@ -188,14 +188,15 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
     /**
      * {@inheritDoc}
      * <p>Parses the body as a Monitor and delegates to
-     * {@code MonitorService.update(int, Monitor, int)}.</p>
+     * {@code MonitorService.update(int, Monitor, int, boolean)}, as for a create.</p>
      */
     @Override
     public String updateMonitor(int id, String monitorJson) {
         try {
             Monitor monitor = readBody(monitorJson, Monitor.class);
-            requireUnrestrictedForLog(monitor, MonitorService.get(id));
-            return Json.write(MonitorService.update(id, monitor, getCurrentUserId()));
+            requireUnrestrictedForLog(monitor, writableMonitor(id));
+            return Json.write(MonitorService.update(id, monitor, getCurrentUserId(),
+                    doesUserHaveChannelRestrictions()));
         } catch (Exception e) {
             throw translate("updateMonitor", e);
         }
@@ -208,7 +209,7 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
     @Override
     public String removeMonitor(int id) {
         try {
-            requireUnrestrictedForLog(MonitorService.get(id));
+            writableMonitor(id);
             MonitorService.delete(id, getCurrentUserId());
             return EMPTY_JSON;
         } catch (Exception e) {
@@ -223,7 +224,7 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
     @Override
     public String setMonitorEnabled(int id, boolean enabled) {
         try {
-            requireUnrestrictedForLog(MonitorService.get(id));
+            writableMonitor(id);
             return Json.write(MonitorService.setEnabled(id, enabled, getCurrentUserId()));
         } catch (Exception e) {
             throw translate("setMonitorEnabled", e);
@@ -302,15 +303,19 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
     /**
      * {@inheritDoc}
      * <p>Parses the body as an Action and delegates to
-     * {@code ActionService.create(Action, int)}, which encrypts secrets
-     * before persisting and redacts the returned copy.</p>
+     * {@code ActionService.createChecked(Action, int, boolean, SaveCheck)}, which
+     * runs the Log check under the save's row locks, answers a Log monitor's
+     * id as a missing one for a caller with channel restrictions, encrypts
+     * secrets before persisting and redacts the returned copy.</p>
      */
     @Override
     public String createAction(String actionJson) {
         try {
             Action action = readBody(actionJson, Action.class);
-            requireUnrestrictedForServerAlerts(action);
-            return Json.write(ActionService.create(action, getCurrentUserId()));
+            action.setId(null); // a new action has no id yet, whatever the body says
+            boolean restricted = doesUserHaveChannelRestrictions(); // before the save's transaction; see below
+            return Json.write(ActionService.createChecked(action, getCurrentUserId(), restricted,
+                    (existing, incoming) -> requireUnrestrictedForLogActions(restricted, incoming)));
         } catch (Exception e) {
             throw translate("createAction", e);
         }
@@ -319,7 +324,7 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
     /**
      * {@inheritDoc}
      * <p>Parses the body as an Action and delegates to
-     * {@code ActionService.update(int, Action, int)}; a redaction-marker
+     * {@code ActionService.updateChecked(int, Action, int, boolean, SaveCheck)}; a redaction-marker
      * secret in the body means "keep the stored secret", so round-tripping a
      * GET response saves cleanly.</p>
      */
@@ -327,11 +332,10 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
     public String updateAction(int id, String actionJson) {
         try {
             Action action = readBody(actionJson, Action.class);
-            if (doesUserHaveChannelRestrictions()) {
-                action.setId(id);
-                requireUnrestrictedForServerAlerts(ActionService.get(id), action);
-            }
-            return Json.write(ActionService.update(id, action, getCurrentUserId()));
+            boolean restricted = doesUserHaveChannelRestrictions(); // before the save's transaction; see below
+            // The check reads the stored action and the monitors under the save's row locks.
+            return Json.write(ActionService.updateChecked(id, action, getCurrentUserId(), restricted,
+                    (existing, incoming) -> requireUnrestrictedForLogActions(restricted, existing, incoming)));
         } catch (Exception e) {
             throw translate("updateAction", e);
         }
@@ -339,15 +343,15 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
 
     /**
      * {@inheritDoc}
-     * <p>Delegates to {@code ActionService.delete(int, int)}.</p>
+     * <p>Delegates to {@code ActionService.deleteChecked(int, int, DeleteCheck)},
+     * which runs the Log check under the delete's row locks.</p>
      */
     @Override
     public String removeAction(int id) {
         try {
-            if (doesUserHaveChannelRestrictions()) {
-                requireUnrestrictedForServerAlerts(ActionService.get(id));
-            }
-            ActionService.delete(id, getCurrentUserId());
+            boolean restricted = doesUserHaveChannelRestrictions(); // before the delete's transaction; see below
+            ActionService.deleteChecked(id, getCurrentUserId(),
+                    stored -> requireUnrestrictedForLogActions(restricted, stored));
             return EMPTY_JSON;
         } catch (Exception e) {
             throw translate("removeAction", e);
@@ -839,34 +843,21 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
      * body is required" and "the body is not JSON" are wire concerns this
      * layer owns, exactly as for the bulk endpoints — and delegates the
      * document's own validity, the name matching, and every write to
-     * {@link ExportImportService#importDocument(JsonNode, int)}.</p>
+     * {@link ExportImportService#importDocument(JsonNode, int, boolean)}.
+     * For a caller with channel restrictions, the import skips each entry
+     * that touches Log, one by one, with one reason; see that class.</p>
      */
     @Override
     public String importConfiguration(String bodyJson) {
         try {
             JsonNode document = readBodyTree(bodyJson);
             ExportImportService.validateDocument(document);
-            for (JsonNode entry : document.path("monitors")) {
-                MonitorType type = importedType(entry);
-                if (type == null || type.kind() != MonitorKind.CHANNEL) {
-                    // Fail closed: an entry this check can't read is refused too.
-                    requireUnrestrictedForLogMonitors();
-                }
-            }
-            if (doesUserHaveChannelRestrictions() && !document.path("actions").isEmpty()) {
-                // One read of the stored actions and monitors for every entry.
-                ServerAlertReach reach = ServerAlertReach.current();
-                ExportImportService.ImportedActionReader reader = new ExportImportService.ImportedActionReader();
-                for (JsonNode entry : document.path("actions")) {
-                    requireUnrestrictedForServerAlerts(reach, importedActions(reader, entry));
-                }
-            }
             if (!document.path("maintenanceWindows").isEmpty()
                     && document.path("maintenanceWindows").isArray()) {
                 requireScheduleImportPermission();
             }
             return Json.write(ExportImportService.importDocument(
-                    document, getCurrentUserId()));
+                    document, getCurrentUserId(), doesUserHaveChannelRestrictions()));
         } catch (Exception e) {
             throw translate("importConfiguration", e);
         }
@@ -896,54 +887,55 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
     }
 
     /**
-     * An action that can receive Log alerts delivers server-wide data, Log
-     * problems, notifications and their matched lines, to recipients its
-     * author chooses. So, like a Log monitor, only a caller without channel
-     * restrictions may create, change, delete or import one. See
-     * {@link ServerAlertReach} for "can receive".
+     * The stored monitor a write names. For a caller with channel restrictions
+     * a Log monitor is answered exactly as a missing one, 404 with the same
+     * text, so its id says nothing about whether it exists.
      */
-    private void requireUnrestrictedForServerAlerts(Action... actions) {
-        if (doesUserHaveChannelRestrictions()) {
-            requireUnrestrictedForServerAlerts(ServerAlertReach.current(), actions);
+    private Monitor writableMonitor(int id) {
+        Monitor stored = MonitorService.get(id);
+        if (doesUserHaveChannelRestrictions() && isLog(stored)) {
+            throw MonitorService.notFound(id);
         }
+        return stored;
     }
 
-    /** As above, against one read of the stored actions and monitors; a {@code null} action is refused. */
-    private void requireUnrestrictedForServerAlerts(ServerAlertReach reach, Action... actions) {
-        if (!doesUserHaveChannelRestrictions()) {
-            return;
-        }
-        for (Action action : actions) {
-            if (action == null || reach.receives(action)) {
-                throw apiError(Status.FORBIDDEN, "Only users without channel restrictions can create, change or "
-                        + "delete an action that can receive Log alerts");
-            }
+    private static boolean isLog(Monitor monitor) {
+        return monitor != null && monitor.getMonitorType() != null
+                && monitor.getMonitorType().kind() != MonitorKind.CHANNEL;
+    }
+
+    /** The one refusal for every action a user with channel restrictions may not write; see below. */
+    static final String LOG_ACTION_FORBIDDEN = "Only users without channel restrictions can create, change, delete "
+            + "or import an action whose conditions name Log lines, a Log monitor, or a monitor this server "
+            + "doesn't have";
+
+    /**
+     * Log alerts reach only actions that name Log, and such an action delivers
+     * server-wide data, Log problems, notifications and their matched lines,
+     * to recipients its author chooses. So, like a Log monitor, only a caller
+     * without channel restrictions may create, change, delete or import one.
+     * See {@link ServerAlertReach} for "names Log".
+     *
+     * <p>{@code restricted} is the caller's {@link #doesUserHaveChannelRestrictions()},
+     * asked before a save's transaction starts: with rbac installed, the answer
+     * can read rbac's tables through the engine's session manager, and inside
+     * the transaction that read would join it.</p>
+     */
+    private static void requireUnrestrictedForLogActions(boolean restricted, Action... actions) {
+        if (restricted) {
+            requireUnrestrictedForLogActions(ServerAlertReach.current(), actions);
         }
     }
 
     /**
-     * What an import action entry would write and the stored action it would
-     * replace, as the import itself binds them; an entry that can't be read is
-     * {@code null}, so the check fails closed.
+     * As above for a caller with channel restrictions, against one read of the
+     * monitors; a {@code null} (unreadable) action is refused.
      */
-    private static Action[] importedActions(ExportImportService.ImportedActionReader reader, JsonNode entry) {
-        ExportImportService.ImportedAction imported;
-        try {
-            imported = reader.read(entry);
-        } catch (Exception unreadable) {
-            return new Action[] {null};
-        }
-        return imported.replaced() == null ? new Action[] {imported.incoming()}
-                : new Action[] {imported.incoming(), imported.replaced()};
-    }
-
-    /** An import entry's type as the import itself reads it, or {@code null} when it can't be read. */
-    private static MonitorType importedType(JsonNode entry) {
-        try {
-            Monitor monitor = ExportImportService.readMonitor(entry);
-            return monitor != null ? monitor.getMonitorType() : null;
-        } catch (Exception unreadable) {
-            return null;
+    private static void requireUnrestrictedForLogActions(ServerAlertReach reach, Action... actions) {
+        for (Action action : actions) {
+            if (action == null || reach.namesLog(action)) {
+                throw apiError(Status.FORBIDDEN, LOG_ACTION_FORBIDDEN);
+            }
         }
     }
 

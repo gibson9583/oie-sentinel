@@ -23,6 +23,8 @@ import org.openintegrationengine.plugins.sentinel.server.engine.SentinelConnecto
 import org.openintegrationengine.plugins.sentinel.server.engine.SentinelLeadership;
 import org.openintegrationengine.plugins.sentinel.server.engine.SentinelScheduler;
 import org.openintegrationengine.plugins.sentinel.server.log.LogPipeline;
+import org.openintegrationengine.plugins.sentinel.server.service.ActionEscalationTargets;
+import org.openintegrationengine.plugins.sentinel.server.service.ActionMonitorReferences;
 import org.openintegrationengine.plugins.sentinel.server.service.SettingsService;
 import org.openintegrationengine.plugins.sentinel.shared.SentinelServletInterface;
 import org.openintegrationengine.plugins.sentinel.shared.model.SentinelSettings;
@@ -32,7 +34,7 @@ import org.openintegrationengine.plugins.sentinel.shared.model.SentinelSettings;
  * plugin.xml. Owns exactly five runtime resources: the connector-status
  * {@code EventListener}, the leader-lease heartbeat, the private Quartz
  * scheduler, the alert dispatch thread pool, and the log pipeline for Log
- * monitors (an appender on the engine's root logger and a matcher thread),
+ * monitors (an appender run from the engine's root logger and a matcher thread),
  * wired up in {@link #start()} and torn down in {@link #stop()}. Everything
  * else in the plugin is
  * stateless (static services/repositories) or a self-managing singleton, so
@@ -158,6 +160,20 @@ public class SentinelServicePlugin implements ServicePlugin {
             }
 
             probeSnsClasspath();
+
+            // Before anything dispatches: a monitor id an action names but no
+            // monitor has could be handed to a new Log monitor.
+            try {
+                ActionMonitorReferences.reconcile();
+            } catch (Exception e) {
+                log.error("Could not check the monitor ids in Sentinel action conditions", e);
+            }
+            // Escalations to an action deleted before targets were kept as negative ids.
+            try {
+                ActionEscalationTargets.reconcile();
+            } catch (Exception e) {
+                log.error("Could not check the escalation targets of Sentinel actions", e);
+            }
 
             // Before the scheduler: the evaluator hands every notification to
             // this pool, and a tick that found no pool would drop its alerts.

@@ -141,10 +141,11 @@ export function MonitorHistoryPanel({ monitorId, notifications }) {
             <div className="panel-header" style={{ flexWrap: 'wrap', rowGap: 6 }}>
                 Alerting history
                 <div className="panel-tools" style={{ flexWrap: 'wrap', rowGap: 6 }}>
-                    <div className="segpill">
+                    <div className="segpill" role="group" aria-label="History range">
                         {HISTORY_RANGES.map((r) => (
                             <button key={r.key} type="button"
                                 className={rangeKey === r.key ? 'on' : ''}
+                                aria-pressed={rangeKey === r.key}
                                 onClick={() => setRangeKey(r.key)}>{r.label}</button>
                         ))}
                     </div>
@@ -161,7 +162,8 @@ export function MonitorHistoryPanel({ monitorId, notifications }) {
                     <div style={{ marginBottom: 8 }}>
                         <span className="text-err">Could not load history.</span>{' '}
                         <span className="text-text-dim">{api.error}</span>{' '}
-                        <button type="button" className="btn btn-sm" onClick={api.reload}>Retry</button>
+                        <button type="button" className="btn btn-sm" aria-label="Retry loading the history"
+                            onClick={api.reload}>Retry</button>
                     </div>
                 ) : null}
                 {!history && !api.error ? <div className="sn-empty">Loading history…</div> : null}

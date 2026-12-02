@@ -8,6 +8,11 @@ package org.openintegrationengine.plugins.sentinel.server.engine;
 import java.time.Instant;
 import java.util.List;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import com.fasterxml.jackson.databind.JsonNode;
+
 import org.openintegrationengine.plugins.sentinel.server.alert.ActionDispatcher;
 import org.openintegrationengine.plugins.sentinel.server.alert.AlertPayload;
 import org.openintegrationengine.plugins.sentinel.server.db.AlertEventRepository;
@@ -42,11 +47,18 @@ import org.openintegrationengine.plugins.sentinel.shared.model.TriggerStatus;
  * and re-arms when it reads false. Its trigger state is PROBLEM while fired,
  * with no alert held; a data gap neither re-arms nor fires it.</p>
  *
+ * <p>Saving or enabling the monitor re-arms it too, and its consecutive
+ * breaches start again: a trigger state last evaluated before the monitor's
+ * updated time belongs to the old definition (see {@link #predatesSave}). An
+ * open problem is kept and judged by the new definition.</p>
+ *
  * <p>A problem still open when the outcome changes to notifications is no
  * longer evaluated, so the next evaluation resolves it with
  * {@link #OUTCOME_CHANGED_MESSAGE} and the trigger starts fresh.</p>
  */
 final class LogMonitorEvaluation {
+
+    private static final Logger log = LoggerFactory.getLogger(LogMonitorEvaluation.class);
 
     static final String OUTCOME_CHANGED_MESSAGE =
             "Monitor outcome changed to notifications; this problem is no longer evaluated";
@@ -60,7 +72,40 @@ final class LogMonitorEvaluation {
             resolveLeftoverProblem(monitor, now, fence);
             return;
         }
-        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, now, settings);
+        // Its value JSON says where the previous window ended.
+        TriggerState prior = ProblemSubject.server().loadTriggerState(monitor.getId(), null);
+        EvaluationOutcome outcome;
+        try {
+            outcome = LogEventsEvaluator.evaluate(monitor, now, settings, prior);
+        } catch (VirtualMachineError fatal) {
+            throw fatal;
+        } catch (Throwable failure) {
+            // An open problem still gets its repeats, escalation and timeout.
+            // If that fails too, the evaluation's failure is still the one
+            // thrown (the tick logs it), carrying the second as suppressed.
+            try {
+                TriggerEvaluatorJob.stillOpen(monitor, ProblemSubject.server(), now, fence);
+            } catch (VirtualMachineError fatal) {
+                fatal.addSuppressed(failure);
+                throw fatal;
+            } catch (Throwable alsoFailed) {
+                failure.addSuppressed(alsoFailed);
+                log.error("The open problem of monitor {} ({}) got no repeat, escalation or timeout check after its "
+                        + "evaluation failed", monitor.getId(), monitor.getName(), alsoFailed);
+            }
+            throw failure;
+        }
+        if (predatesSave(monitor, prior) && prior.getOpenAlertEventId() == null) {
+            startAfresh(monitor, now, fence);
+        }
+        if (LogEventsEvaluator.judgedNothing(outcome)) {
+            // No window has new counts: no breach or OK is counted and the
+            // last breach stays. An open problem, a problem left from before
+            // the outcome became notifications included, still gets its
+            // repeats, escalation and timeout on every tick.
+            TriggerEvaluatorJob.stillOpen(monitor, ProblemSubject.server(), now, fence);
+            return;
+        }
         if (config != null && config.outcome() == LogEventsConfig.Outcome.NOTIFICATION) {
             AlertLifecycleTransaction.execute(fence, afterCommit -> {
                 AlertEvent fired = applyNotification(monitor, outcome, now, afterCommit);
@@ -72,6 +117,53 @@ final class LogMonitorEvaluation {
         } else {
             TriggerEvaluatorJob.applyOutcome(monitor, ProblemSubject.server(), null, outcome, now, fence);
         }
+    }
+
+    /**
+     * Whether a trigger state comes from another save or enable of the
+     * monitor than the one being evaluated, so its fired state and breach
+     * count belong to the old definition. The value JSON keeps the updated
+     * time it judged ({@code savedAt}); comparing that for equality doesn't
+     * depend on clocks or on how the database rounds the time. A state from
+     * before {@code savedAt} was kept falls back to comparing times.
+     */
+    static boolean predatesSave(Monitor monitor, TriggerState state) {
+        Instant saved = monitor.getUpdatedTime();
+        if (state == null || saved == null) {
+            return false;
+        }
+        String judged = valueField(state.getLastValueJson(), "savedAt");
+        if (judged != null) {
+            return !judged.equals(saved.toString());
+        }
+        return state.getLastEvaluatedTime() == null || state.getLastEvaluatedTime().isBefore(saved);
+    }
+
+    /** A text field of a value JSON, or {@code null} when it is absent or unreadable. */
+    static String valueField(String valueJson, String field) {
+        if (valueJson == null || valueJson.isBlank()) {
+            return null;
+        }
+        try {
+            JsonNode value = Json.mapper().readTree(valueJson);
+            return value != null && value.hasNonNull(field) ? value.get(field).asText() : null;
+        } catch (Exception unreadable) {
+            return null;
+        }
+    }
+
+    /** Re-arms a fired notification and drops the breach count, unless a problem is open. */
+    private static void startAfresh(Monitor monitor, Instant now, LeaseFence fence) {
+        AlertLifecycleTransaction.execute(fence, afterCommit -> {
+            TriggerState state = ProblemSubject.server().loadTriggerState(monitor.getId(), null);
+            if (predatesSave(monitor, state) && state.getOpenAlertEventId() == null
+                    && (state.getState() != TriggerStatus.INSUFFICIENT_DATA || state.getConsecutiveBreachCount() > 0)) {
+                state.setState(TriggerStatus.INSUFFICIENT_DATA);
+                state.setConsecutiveBreachCount(0);
+                state.setLastChangeTime(now);
+                TriggerStateRepository.updateTriggerState(state);
+            }
+        });
     }
 
     /** @return the notification written by this evaluation, or {@code null} */

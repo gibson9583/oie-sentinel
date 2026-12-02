@@ -6,11 +6,14 @@
 package org.openintegrationengine.plugins.sentinel.server.engine;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
@@ -18,6 +21,9 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -129,27 +135,37 @@ class LogMonitorEvaluationTest {
         assertEquals("Log", opened.get(0).getChannelName());
         assertEquals("node-a", opened.get(0).getMatches().get(0).node());
 
-        // Still breaching: the same problem takes the new evaluation and gets a still-open pass.
-        samples(monitor, sample("node-a", NOW.plusSeconds(15), 1, null));
+        // Still breaching, in a window that moved: the same problem takes the new evaluation and gets a
+        // still-open pass.
+        samples(monitor, sample("node-a", NOW.plusSeconds(15), 1, null), sample("node-b", NOW.plusSeconds(15), 0, null));
         TriggerEvaluatorJob.evaluateMonitor(monitor, NOW.plusSeconds(20));
         assertEquals(event.getId(), logState(monitor).getOpenAlertEventId());
         assertEquals(1, events(monitor, AlertKind.PROBLEM).size());
         assertEquals(NOW.plusSeconds(20).toString(), details(event).path("lastBreach").asText());
         assertEquals(1, repeated.size());
 
-        // No rows in the window: INSUFFICIENT_DATA keeps the problem open.
+        // No node reports: nothing new is judged, so nothing is counted, and the open problem still gets
+        // its still-open pass.
         TriggerEvaluatorJob.evaluateMonitor(monitor, NOW.plusSeconds(400));
-        assertEquals(TriggerStatus.INSUFFICIENT_DATA, logState(monitor).getState());
+        assertEquals(TriggerStatus.PROBLEM, logState(monitor).getState());
         assertEquals(AlertStatus.PROBLEM, AlertEventRepository.getAlertEvent(event.getId()).getStatus());
         assertEquals(2, repeated.size());
 
-        // node-a covers the next window from its start to its end; node-b stopped before it.
+        // node-a reports again. Every window ending since the last judged end is judged, those reaching
+        // back over it included, and they still hold the two lines 20 seconds apart: the problem takes a
+        // fresh breach. The next evaluation's windows are quiet and node-a's alone: OK.
         List<MatchSample> covering = new ArrayList<>();
-        for (int at = 370; at <= 700; at += 30) {
+        for (int at = 370; at <= 730; at += 30) {
             covering.add(sample("node-a", NOW.plusSeconds(at), 0, null));
         }
         samples(monitor, covering.toArray(new MatchSample[0]));
         TriggerEvaluatorJob.evaluateMonitor(monitor, NOW.plusSeconds(700));
+        assertEquals(TriggerStatus.PROBLEM, logState(monitor).getState());
+        JsonNode judged = Json.mapper().readTree(logState(monitor).getLastValueJson());
+        assertEquals(NOW.plusSeconds(15).toString(), judged.path("spanStart").asText(),
+                "from the end the breach judged through");
+        assertEquals(NOW.plusSeconds(700).toString(), details(event).path("lastBreach").asText());
+        TriggerEvaluatorJob.evaluateMonitor(monitor, NOW.plusSeconds(730));
         assertEquals(TriggerStatus.OK, logState(monitor).getState());
         assertNull(logState(monitor).getOpenAlertEventId());
         assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(event.getId()).getStatus());
@@ -247,12 +263,16 @@ class LogMonitorEvaluationTest {
     void oneEvaluatorTickReadsTheSettingsOnceForAllLogMonitors() {
         Monitor errors = database.logMonitor("errors", "{}");
         Monitor warnings = database.logMonitor("warnings", "{\"minLevel\": \"WARN\"}");
-        try (MockedStatic<SettingsService> settings = mockStatic(SettingsService.class, CALLS_REAL_METHODS)) {
+        try (MockedStatic<SettingsService> settings = mockStatic(SettingsService.class, CALLS_REAL_METHODS);
+                MockedStatic<LogEventsEvaluator> evaluator = mockStatic(LogEventsEvaluator.class, CALLS_REAL_METHODS)) {
             new TriggerEvaluatorJob().execute(null);
             settings.verify(SettingsService::get, times(1));
+            for (Monitor monitor : List.of(errors, warnings)) {
+                evaluator.verify(() -> LogEventsEvaluator.evaluate(
+                        org.mockito.ArgumentMatchers.argThat((Monitor m) -> m.getId().equals(monitor.getId())),
+                        any(), any(), any()), times(1));
+            }
         }
-        assertNotNull(logState(errors), "both monitors were evaluated");
-        assertNotNull(logState(warnings));
     }
 
     @Test
@@ -311,6 +331,193 @@ class LogMonitorEvaluationTest {
         assertEquals(1, events(monitor, AlertKind.NOTIFICATION).size());
     }
 
+    /**
+     * The review's case: an error notification that fired, edited into a
+     * missing-heartbeat notification. The save re-arms it, so the new
+     * condition notifies on its first breach, once.
+     */
+    @Test
+    void savingANotificationMonitorReArmsItSoTheNewConditionNotifiesOnItsFirstBreach() {
+        Monitor monitor = database.logMonitor("Errors", "{\"outcome\":\"NOTIFICATION\"}");
+        evaluate(monitor, NOW, breach(NOW));
+        assertEquals(1, events(monitor, AlertKind.NOTIFICATION).size());
+
+        monitor.setUpdatedTime(NOW.plusSeconds(30));
+        configure(monitor, "{\"condition\":\"AT_MOST\",\"threshold\":0,\"outcome\":\"NOTIFICATION\"}");
+        for (int minute = 1; minute <= 4; minute++) {
+            evaluate(monitor, NOW.plusSeconds(60L * minute), breach(NOW.plusSeconds(60L * minute)));
+        }
+        assertEquals(2, events(monitor, AlertKind.NOTIFICATION).size(),
+                "the edited monitor notifies on its first breach and then stays fired");
+    }
+
+    /**
+     * MySQL's DATETIME rounds a save at 12:00:00.6 up to 12:00:01, later than
+     * an evaluation right after the save. Comparing the evaluated save for
+     * equality re-arms once, not again on the next evaluation.
+     */
+    @Test
+    void aSaveTimeTheDatabaseRoundedUpReArmsTheNotificationOnlyOnce() {
+        Monitor monitor = database.logMonitor("Errors", "{\"outcome\":\"NOTIFICATION\"}");
+        monitor.setUpdatedTime(NOW.plusSeconds(1));
+        evaluate(monitor, NOW.plusMillis(800), judged(monitor, NOW.plusMillis(800)));
+        evaluate(monitor, NOW.plusMillis(30_800), judged(monitor, NOW.plusMillis(30_800)));
+        assertEquals(1, events(monitor, AlertKind.NOTIFICATION).size(), "the same save, so no second notification");
+
+        monitor.setUpdatedTime(NOW.plusSeconds(40));
+        evaluate(monitor, NOW.plusSeconds(60), judged(monitor, NOW.plusSeconds(60)));
+        assertEquals(2, events(monitor, AlertKind.NOTIFICATION).size(), "a new save re-arms it");
+    }
+
+    /**
+     * With a collector interval longer than the evaluator's, an evaluation
+     * can find no new counts. It judges nothing, so it is not another breach,
+     * and it doesn't move the open problem's last breach; the problem still
+     * gets its still-open pass.
+     */
+    @Test
+    void anEvaluationWithNothingNewNeitherCountsNorRefreshesTheLastBreach() throws Exception {
+        Monitor monitor = database.logMonitor("Errors", "{}");
+        monitor.setMinConsecutiveBreaches(2);
+        evaluate(monitor, NOW.plusSeconds(1), breach(NOW.plusSeconds(1)));
+        evaluate(monitor, NOW.plusSeconds(31), nothingNew());
+        assertEquals(List.of(), events(monitor, AlertKind.PROBLEM), "one judged breach");
+
+        evaluate(monitor, NOW.plusSeconds(61), breach(NOW.plusSeconds(61)));
+        List<AlertEvent> opened = events(monitor, AlertKind.PROBLEM);
+        assertEquals(1, opened.size(), "the second judged breach");
+        int passes = repeated.size();
+        evaluate(monitor, NOW.plusSeconds(91), nothingNew());
+        assertEquals(NOW.plusSeconds(61).toString(), details(opened.get(0)).path("lastBreach").asText(),
+                "nothing new doesn't refresh it");
+        assertEquals(passes + 1, repeated.size(), "repeats and escalation still get their pass");
+    }
+
+    /** A timed problem still clears while nothing new is counted, from its last breach. */
+    @Test
+    void aTimedProblemClearsWhileNothingNewIsCounted() throws Exception {
+        Monitor monitor = database.logMonitor("Log errors", "{\"clearMode\":\"TIMEOUT\",\"clearAfterSeconds\":120}");
+        evaluate(monitor, NOW.plusSeconds(1), breach(NOW.plusSeconds(1)));
+        long id = logState(monitor).getOpenAlertEventId();
+        evaluate(monitor, NOW.plusSeconds(61), EvaluationOutcome.ok("{\"count\":0,\"verdict\":\"OK\"}"));
+        evaluate(monitor, NOW.plusSeconds(91), nothingNew());
+        assertEquals(AlertStatus.PROBLEM, AlertEventRepository.getAlertEvent(id).getStatus(), "held open by its timeout");
+        evaluate(monitor, NOW.plusSeconds(121), nothingNew());
+        assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(id).getStatus(),
+                "120 seconds after the breach, though nothing new was counted");
+        assertEquals(TriggerStatus.OK, logState(monitor).getState(), "the last judged verdict was OK");
+    }
+
+    /**
+     * The review's case: a problem left open when the monitor's outcome
+     * became notifications got no repeats, escalation or timeout while
+     * nothing new was counted.
+     */
+    @Test
+    void aProblemLeftOnANotificationMonitorGetsItsStillOpenPassWhileNothingIsNew() {
+        Monitor monitor = database.logMonitor("Errors", "{}");
+        evaluate(monitor, NOW.plusSeconds(1), breach(NOW.plusSeconds(1)));
+        assertEquals(1, events(monitor, AlertKind.PROBLEM).size());
+        configure(monitor, "{\"outcome\":\"NOTIFICATION\"}");
+        int passes = repeated.size();
+        evaluate(monitor, NOW.plusSeconds(31), nothingNew());
+        assertEquals(passes + 1, repeated.size(), "repeats and escalation still get their pass");
+    }
+
+    /** The review's case: an evaluation that threw skipped the open problem's still-open pass. */
+    @Test
+    void anOpenProblemGetsItsStillOpenPassWhenTheEvaluationThrows() {
+        Monitor monitor = database.logMonitor("Errors", "{}");
+        evaluate(monitor, NOW.plusSeconds(1), breach(NOW.plusSeconds(1)));
+        int passes = repeated.size();
+        try (MockedStatic<LogEventsEvaluator> evaluator = mockStatic(LogEventsEvaluator.class)) {
+            evaluator.when(() -> LogEventsEvaluator.evaluate(any(), any(), any(), any()))
+                    .thenThrow(new IllegalStateException("unreadable rows"));
+            assertThrows(IllegalStateException.class, () -> TriggerEvaluatorJob.evaluateMonitor(monitor, NOW.plusSeconds(31)));
+        }
+        assertEquals(passes + 1, repeated.size(), "repeats and escalation still get their pass");
+    }
+
+    /**
+     * The review's case: when the still-open pass failed too, its failure
+     * replaced the evaluation's, so the evaluation's failure was never logged.
+     * The evaluation's is thrown, carrying the pass's as suppressed, and both
+     * are logged: the pass's here, the evaluation's by the tick.
+     */
+    @Test
+    void whenTheStillOpenPassFailsTooBothFailuresAreKeptAndLogged() {
+        Monitor monitor = database.logMonitor("Errors", "{}");
+        evaluate(monitor, NOW.plusSeconds(1), breach(NOW.plusSeconds(1)));
+        IllegalStateException evaluation = new IllegalStateException("unreadable rows");
+        IllegalStateException pass = new IllegalStateException("the pass failed too");
+        ByteArrayOutputStream captured = new ByteArrayOutputStream();
+        PrintStream original = System.err;
+        try (MockedStatic<LogEventsEvaluator> evaluator = mockStatic(LogEventsEvaluator.class);
+                MockedStatic<TriggerEvaluatorJob> job = mockStatic(TriggerEvaluatorJob.class, CALLS_REAL_METHODS)) {
+            evaluator.when(() -> LogEventsEvaluator.evaluate(any(), any(), any(), any())).thenThrow(evaluation);
+            job.when(() -> TriggerEvaluatorJob.stillOpen(any(), any(), any(), any())).thenThrow(pass);
+            IllegalStateException thrown = assertThrows(IllegalStateException.class,
+                    () -> TriggerEvaluatorJob.evaluateMonitor(monitor, NOW.plusSeconds(31)));
+            assertSame(evaluation, thrown);
+            assertEquals(List.of(pass), List.of(thrown.getSuppressed()));
+
+            System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
+            new TriggerEvaluatorJob().execute(null);
+        } finally {
+            System.setErr(original);
+        }
+        String logged = captured.toString(StandardCharsets.UTF_8);
+        assertTrue(logged.contains("The open problem of monitor " + monitor.getId() + " (Errors) got no repeat"), logged);
+        assertTrue(logged.contains("Evaluation failed for monitor " + monitor.getId() + " (Errors)"), logged);
+        assertTrue(logged.contains("unreadable rows"), logged);
+        assertTrue(logged.contains("Suppressed: java.lang.IllegalStateException: the pass failed too"), logged);
+    }
+
+    /**
+     * The review's case: an Error in one monitor's evaluation, such as running
+     * out of a resource, ended the whole tick. Only a VirtualMachineError still
+     * does; anything else costs only that monitor.
+     */
+    @Test
+    void oneMonitorsErrorDoesNotEndTheTickForTheOthers() {
+        Monitor broken = database.logMonitor("Broken", "{}");
+        Monitor fine = database.logMonitor("Fine", "{}");
+        try (MockedStatic<LogEventsEvaluator> evaluator = mockStatic(LogEventsEvaluator.class)) {
+            evaluator.when(() -> LogEventsEvaluator.evaluate(argThat(m -> m != null && broken.getId().equals(m.getId())),
+                    any(), any(), any())).thenThrow(new LinkageError("a class failed to load"));
+            evaluator.when(() -> LogEventsEvaluator.evaluate(argThat(m -> m != null && fine.getId().equals(m.getId())),
+                    any(), any(), any())).thenReturn(breach(NOW));
+            evaluator.when(() -> LogEventsEvaluator.judgedNothing(any())).thenCallRealMethod();
+            new TriggerEvaluatorJob().execute(null);
+        }
+        assertEquals(1, events(fine, AlertKind.PROBLEM).size(), "the monitor after the broken one was evaluated");
+    }
+
+    /** What the evaluator says when no window has new counts. */
+    private static EvaluationOutcome nothingNew() {
+        return EvaluationOutcome.insufficientData("{\"windows\":0}");
+    }
+
+    /** A breach that says which save it judged, as the real evaluator's does. */
+    private static EvaluationOutcome judged(Monitor monitor, Instant at) {
+        return EvaluationOutcome.breach("{\"count\":1,\"lastBreach\":\"" + at + "\",\"savedAt\":\""
+                + monitor.getUpdatedTime() + "\"}", "1 matching log line in the last 300s");
+    }
+
+    @Test
+    void savingAProblemMonitorStartsItsConsecutiveBreachesAgain() {
+        Monitor monitor = database.logMonitor("Errors", "{}");
+        monitor.setMinConsecutiveBreaches(2);
+        evaluate(monitor, NOW, breach(NOW));
+
+        monitor.setUpdatedTime(NOW.plusSeconds(30));
+        configure(monitor, "{\"threshold\":2}");
+        evaluate(monitor, NOW.plusSeconds(60), breach(NOW.plusSeconds(60)));
+        assertEquals(List.of(), events(monitor, AlertKind.PROBLEM), "the breach before the save doesn't count");
+        evaluate(monitor, NOW.plusSeconds(120), breach(NOW.plusSeconds(120)));
+        assertEquals(1, events(monitor, AlertKind.PROBLEM).size());
+    }
+
     @Test
     void switchingTheOutcomeToNotificationsResolvesTheOpenProblemAndStartsFresh() {
         Monitor monitor = database.logMonitor("Log errors", "{}");
@@ -364,14 +571,40 @@ class LogMonitorEvaluationTest {
         assertEquals(List.of(), events(monitor, AlertKind.NOTIFICATION), "the nodes write these, not the leader");
     }
 
+    /**
+     * The review's case: a 60-second collector, a 30-second evaluator and a
+     * 30-second window. A line six seconds after a flush is written by the
+     * next flush, a minute later, when the window has moved on by 60 seconds.
+     * That evaluation reaches back to where the previous window ended, kept
+     * in the trigger state, so the line is counted and notifies.
+     */
+    @Test
+    void aLineSixSecondsAfterAFlushIsCountedWhenTheCollectorIntervalIsLongerThanTheWindow() throws Exception {
+        database.collectorIntervalSeconds(60);
+        database.setting("evaluator.interval.seconds", 30);
+        Monitor monitor = database.logMonitor("Every error",
+                "{\"windowSeconds\":30,\"threshold\":1,\"outcome\":\"NOTIFICATION\"}");
+        samples(monitor, sample("node-a", NOW, 0, null));
+        TriggerEvaluatorJob.evaluateMonitor(monitor, NOW.plusSeconds(30));
+        assertEquals(List.of(), events(monitor, AlertKind.NOTIFICATION));
+
+        samples(monitor, new MatchSample(null, "node-a", 0, null, NOW.plusSeconds(60), 1, null, true,
+                "{\"" + NOW.plusSeconds(6).getEpochSecond() + "\":1}"));
+        TriggerEvaluatorJob.evaluateMonitor(monitor, NOW.plusMillis(60_500));
+        List<AlertEvent> notified = events(monitor, AlertKind.NOTIFICATION);
+        assertEquals(1, notified.size(), "the line six seconds after the first flush notifies");
+        assertEquals("1 matching log line in 30s, within the last 89s (at least 1)", notified.get(0).getMessage(),
+                "every 30-second window ending in the 60 seconds since the last judged end");
+    }
+
     @Test
     void eachOccurrenceAsANotificationIsLeftToTheNodesAndEachOccurrenceAsAProblemIsEvaluated() {
         Monitor notifications = database.logMonitor("each", "{\"condition\":\"EACH\",\"outcome\":\"NOTIFICATION\"}");
         Monitor problems = database.logMonitor("each problem", "{\"condition\":\"EACH\"}");
         try (MockedStatic<LogEventsEvaluator> evaluator = mockStatic(LogEventsEvaluator.class)) {
-            evaluator.when(() -> LogEventsEvaluator.evaluate(any(), any(), any())).thenReturn(breach(NOW));
+            evaluator.when(() -> LogEventsEvaluator.evaluate(any(), any(), any(), any())).thenReturn(breach(NOW));
             TriggerEvaluatorJob.evaluateMonitor(notifications, NOW);
-            evaluator.verify(() -> LogEventsEvaluator.evaluate(any(), any(), any()), never());
+            evaluator.verify(() -> LogEventsEvaluator.evaluate(any(), any(), any(), any()), never());
             TriggerEvaluatorJob.evaluateMonitor(problems, NOW);
         }
         assertEquals(List.of(), TriggerStateRepository.listTriggerStatesByMonitor(notifications.getId()));
@@ -505,7 +738,8 @@ class LogMonitorEvaluationTest {
 
     private void evaluate(Monitor monitor, Instant at, EvaluationOutcome outcome) {
         try (MockedStatic<LogEventsEvaluator> evaluator = mockStatic(LogEventsEvaluator.class)) {
-            evaluator.when(() -> LogEventsEvaluator.evaluate(any(), any(), any())).thenReturn(outcome);
+            evaluator.when(() -> LogEventsEvaluator.evaluate(any(), any(), any(), any())).thenReturn(outcome);
+            evaluator.when(() -> LogEventsEvaluator.judgedNothing(any())).thenCallRealMethod();
             TriggerEvaluatorJob.evaluateMonitor(monitor, at);
         }
     }
@@ -566,10 +800,10 @@ class LogMonitorEvaluationTest {
         return event;
     }
 
-    /** A row whose lines were all logged in the second it was written. */
+    /** A row whose lines were all logged in the second before it was written. */
     private static MatchSample sample(String node, Instant time, long count, String matchesJson) {
         return new MatchSample(null, node, 0, null, time, count, matchesJson, true,
-                count > 0 ? "{\"" + time.getEpochSecond() + "\":" + count + "}" : null);
+                count > 0 ? "{\"" + (time.getEpochSecond() - 1) + "\":" + count + "}" : null);
     }
 
     private static void samples(Monitor monitor, MatchSample... samples) {

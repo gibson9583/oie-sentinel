@@ -418,9 +418,11 @@ public final class ActionDispatcher {
      * Javadoc). Never throws.
      *
      * <p>A NOTIFICATION row (already RESOLVED, opened edge pending) takes this
-     * edge only, once: schedules and ceilings apply as to a problem, but a
-     * suppressed notification, or one past the ceiling (covered by the
-     * window's rollup), is consumed rather than sent later.</p>
+     * edge only, once per action. Schedules apply as to a resolved problem, so
+     * a suppressed notification is consumed rather than sent later. Storm
+     * control applies as to a problem: past an action's ceiling the
+     * notification is held, and once the ceiling clears it is sent on its own
+     * to that action, even if it set off or fell into the window's rollup.</p>
      *
      * @param event   the freshly opened alert event (already persisted, id set)
      * @param payload the display-resolved snapshot built by the evaluator;
@@ -757,6 +759,12 @@ public final class ActionDispatcher {
                 log.warn("Action {} ('{}') escalates to action id {}, which is not an enabled action "
                                 + "(deleted or disabled); ending the chain for alert event {}",
                         current.getId(), current.getName(), targetId, event.getId());
+                return true;
+            }
+            if (isServer(payload) && !ActionConditionMatcher.namesLog(target, payload)) {
+                // A Log alert reaches only actions that name Log, escalation targets too.
+                log.debug("Action {} ('{}') doesn't name Log, so the escalation of Log alert event {} stops before it",
+                        target.getId(), target.getName(), event.getId());
                 return true;
             }
             authorizingSources.add(current);
@@ -1235,7 +1243,7 @@ public final class ActionDispatcher {
                         entryPassComplete &= eligibility == ActionDecision.INAPPLICABLE;
                         continue;
                     }
-                    if (!resolvedPhase && hasProblemRow(priorRows, action.getId())) {
+                    if (!resolvedPhase && hasProblemRow(priorRows, action.getId(), notification)) {
                         continue; // stale/duplicate open task: already accounted
                     }
                     if (resolvedPhase && hasResolutionRow(priorRows, action.getId())) {
@@ -1382,6 +1390,14 @@ public final class ActionDispatcher {
             case ROLLUP:
                 accounted = attemptRollup(action, event, payload, verdict,
                         receipt, resolvedPhase, authorizingSources);
+                if (event.getKind() == AlertKind.NOTIFICATION) {
+                    // A problem's rollup row accounts for its opened edge, and
+                    // the open problem has its repeats. A notification has
+                    // nothing after this edge, so it stays held for this action
+                    // and is sent on its own once the ceiling clears; its
+                    // rollup row is never taken for that send (see hasProblemRow).
+                    accounted = false;
+                }
                 break;
             case SILENT:
             default:
@@ -1389,7 +1405,8 @@ public final class ActionDispatcher {
                                 + "window's rollup; alert event {} produces no notification",
                         action.getId(), action.getName(), verdict.sent(), verdict.windowSeconds(),
                         event.getId());
-                return event.getKind() == AlertKind.NOTIFICATION;
+                // Held, problem or notification: delivered once the ceiling clears.
+                return false;
         }
         if (!receipt.transportAttempted) {
             AlertStormControl.releaseReservation(verdict);
@@ -1578,7 +1595,8 @@ public final class ActionDispatcher {
             if (current == null || !current.isEnabled()
                     || (requireSubscription && (!firesOnPhase(current.getOperationMode(), resolvedPhase)
                             || !ActionConditionMatcher.matches(current,
-                                    withEventType(payload, payload.conditionEventType(resolvedPhase)))))) {
+                                    withEventType(payload, payload.conditionEventType(resolvedPhase)))))
+                    || (isServer(payload) && !ActionConditionMatcher.namesLog(current, payload))) {
                 return ActionDecision.INAPPLICABLE;
             }
             // Do not splice new credentials/routing into a decision whose
@@ -1605,6 +1623,11 @@ public final class ActionDispatcher {
         if (decision != ActionDecision.ALLOW) {
             throw new DispatchDeferredException("Action configuration changed or could not be read before delivery");
         }
+    }
+
+    /** A Log alert, about the engine rather than a channel. */
+    private static boolean isServer(AlertPayload payload) {
+        return payload != null && payload.subject() != null && payload.subject().isServer();
     }
 
     private static boolean sameDeliveryDefinition(Action left, Action right) {
@@ -1933,13 +1956,22 @@ public final class ActionDispatcher {
     }
 
     private static boolean hasProblemRow(List<ActionDispatchLog> rows, Integer actionId) {
+        return hasProblemRow(rows, actionId, false);
+    }
+
+    /**
+     * @param ignoreRollups whether a rollup row doesn't count: a notification
+     *                      is accounted for an action only by its own send
+     */
+    private static boolean hasProblemRow(List<ActionDispatchLog> rows, Integer actionId, boolean ignoreRollups) {
         if (rows == null || actionId == null) {
             return false;
         }
         for (ActionDispatchLog row : rows) {
             String marker = row.getErrorMessage();
             if (actionId.equals(row.getActionId())
-                    && (marker == null || !marker.contains(RESOLUTION_MARKER))) {
+                    && (marker == null || !marker.contains(RESOLUTION_MARKER))
+                    && !(ignoreRollups && marker != null && marker.startsWith(AlertStormControl.ROLLUP_MARKER))) {
                 return true;
             }
         }

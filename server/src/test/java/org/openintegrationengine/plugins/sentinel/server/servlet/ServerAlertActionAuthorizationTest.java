@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
@@ -55,18 +56,23 @@ import org.openintegrationengine.plugins.sentinel.shared.model.ScopeType;
  */
 class ServerAlertActionAuthorizationTest {
 
-    private static final String FORBIDDEN =
-            "Only users without channel restrictions can create, change or delete an action that can receive Log alerts";
+    private static final String FORBIDDEN = "Only users without channel restrictions can create, change, delete "
+            + "or import an action whose conditions name Log lines, a Log monitor, or a monitor this server "
+            + "doesn't have";
     private static final int LOG_MONITOR = 5;
     private static final int CHANNEL_MONITOR = 6;
-    /** Stored: 1 has no conditions, 2 and 3 are channel-scoped, and 1 escalates to 3. */
+    /** Stored: 1 has no conditions, 2 and 3 are channel-scoped, 1 escalates to 3, and 4 names the Log monitor. */
     private static final int UNFILTERED = 1;
     private static final int CHANNEL_SCOPED = 2;
     private static final int ESCALATION_TARGET = 3;
+    private static final int LOG_ACTION = 4;
     private static final String CHANNEL = "[{\"field\":\"CHANNEL\",\"operator\":\"=\",\"value\":\"c-1\"}]";
 
     private final List<Action> stored = new ArrayList<>();
     private final List<Monitor> monitors = new ArrayList<>();
+    /** What the stand-in service wrote after the check passed. */
+    private final List<Action> written = new ArrayList<>();
+    private final List<Integer> deleted = new ArrayList<>();
     private MockedStatic<ActionRepository> actionRows;
     private MockedStatic<MonitorRepository> monitorRows;
     private MockedStatic<ActionService> actions;
@@ -79,6 +85,7 @@ class ServerAlertActionAuthorizationTest {
         stored.add(action(UNFILTERED, "Page everyone", null, ESCALATION_TARGET));
         stored.add(action(CHANNEL_SCOPED, "Channel team", CHANNEL, null));
         stored.add(action(ESCALATION_TARGET, "Escalation desk", CHANNEL, null));
+        stored.add(action(LOG_ACTION, "Log page", "[{\"field\":\"MONITOR\",\"operator\":\"IN\",\"value\":[\"5\"]}]", null));
         monitors.add(monitor(LOG_MONITOR, "Log errors", MonitorType.LOG_EVENTS));
         monitors.add(monitor(CHANNEL_MONITOR, "Inactivity", MonitorType.INACTIVITY));
 
@@ -90,8 +97,23 @@ class ServerAlertActionAuthorizationTest {
         actions.when(ActionService::list).thenReturn(stored);
         actions.when(() -> ActionService.get(anyInt())).thenAnswer(call -> stored.stream()
                 .filter(action -> action.getId().equals(call.getArgument(0))).findFirst().orElseThrow());
-        actions.when(() -> ActionService.create(any(), anyInt())).thenAnswer(call -> call.getArgument(0));
-        actions.when(() -> ActionService.update(anyInt(), any(), anyInt())).thenAnswer(call -> call.getArgument(1));
+        // The service runs the servlet's check under its locks, and writes only if it passes.
+        actions.when(() -> ActionService.createChecked(any(), anyInt(), anyBoolean(), any())).thenAnswer(call -> {
+            call.<ActionService.SaveCheck>getArgument(3).check(null, call.getArgument(0));
+            written.add(call.getArgument(0));
+            return call.getArgument(0);
+        });
+        actions.when(() -> ActionService.updateChecked(anyInt(), any(), anyInt(), anyBoolean(), any())).thenAnswer(call -> {
+            call.<ActionService.SaveCheck>getArgument(4).check(ActionService.get(call.getArgument(0)),
+                    call.getArgument(1));
+            written.add(call.getArgument(1));
+            return call.getArgument(1);
+        });
+        actions.when(() -> ActionService.deleteChecked(anyInt(), anyInt(), any())).thenAnswer(call -> {
+            call.<ActionService.DeleteCheck>getArgument(2).check(ActionService.get(call.getArgument(0)));
+            deleted.add(call.getArgument(0));
+            return null;
+        });
         monitorService = mockStatic(MonitorService.class);
         monitorService.when(MonitorService::list).thenReturn(monitors);
         windows = mockStatic(MaintenanceWindowService.class);
@@ -113,92 +135,92 @@ class ServerAlertActionAuthorizationTest {
 
     @ParameterizedTest
     @ValueSource(strings = {
-            "",
             ",\"conditionJson\":\"[{\\\"field\\\":\\\"MONITOR_TYPE\\\",\\\"operator\\\":\\\"=\\\",\\\"value\\\":\\\"LOG_EVENTS\\\"}]\"",
             ",\"conditionJson\":\"[{\\\"field\\\":\\\"MONITOR\\\",\\\"operator\\\":\\\"IN\\\",\\\"value\\\":[\\\"5\\\"]}]\"",
-            ",\"conditionJson\":\"[{\\\"field\\\":\\\"SEVERITY\\\",\\\"operator\\\":\\\">=\\\",\\\"value\\\":\\\"HIGH\\\"}]\""})
-    void aRestrictedManagerCannotCreateAnActionThatCanReceiveLogAlerts(String condition) {
+            ",\"conditionJson\":\"[{\\\"field\\\":\\\"MONITOR\\\",\\\"operator\\\":\\\"=\\\",\\\"value\\\":\\\"99\\\"}]\"",
+            // The dispatcher trims a padded field name, so the save check does too.
+            ",\"conditionJson\":\"[{\\\"field\\\":\\\" MONITOR_TYPE \\\",\\\"operator\\\":\\\"=\\\",\\\"value\\\":\\\"LOG_EVENTS\\\"}]\""})
+    void aRestrictedManagerCannotCreateAnActionThatNamesLog(String condition) {
         assertForbidden(() -> servlet(true).createAction(body("New page", condition)));
-        actions.verify(() -> ActionService.create(any(), anyInt()), never());
+        assertEquals(List.of(), written, "nothing written");
 
         servlet(false).createAction(body("New page", condition));
-        actions.verify(() -> ActionService.create(any(), eq(42)));
+        assertEquals(1, written.size(), "written for an unrestricted caller");
     }
 
+    /** As in 1.2.2: catch-all, severity-only, channel monitor type and channel actions, now never Log alerts. */
     @ParameterizedTest
     @ValueSource(strings = {
+            "",
+            ",\"conditionJson\":\"[{\\\"field\\\":\\\"SEVERITY\\\",\\\"operator\\\":\\\">=\\\",\\\"value\\\":\\\"HIGH\\\"}]\"",
+            ",\"conditionJson\":\"[{\\\"field\\\":\\\"MONITOR_TYPE\\\",\\\"operator\\\":\\\"=\\\",\\\"value\\\":\\\"INACTIVITY\\\"}]\"",
+            ",\"conditionJson\":\"[{\\\"field\\\":\\\"MONITOR_TYPE\\\",\\\"operator\\\":\\\"!=\\\",\\\"value\\\":\\\"LOG_EVENTS\\\"}]\"",
             ",\"conditionJson\":\"[{\\\"field\\\":\\\"CHANNEL\\\",\\\"operator\\\":\\\"=\\\",\\\"value\\\":\\\"c-1\\\"}]\"",
-            ",\"conditionJson\":\"[{\\\"field\\\":\\\"MONITOR\\\",\\\"operator\\\":\\\"=\\\",\\\"value\\\":\\\"6\\\"}]\""})
-    void aRestrictedManagerCanStillCreateAChannelScopedAction(String condition) {
-        servlet(true).createAction(body("Channel page", condition));
-        actions.verify(() -> ActionService.create(any(), eq(42)));
+            // A channel row means it can never receive a Log alert, so naming Log beside it is harmless.
+            ",\"conditionJson\":\"[{\\\"field\\\":\\\"CHANNEL\\\",\\\"operator\\\":\\\"=\\\",\\\"value\\\":\\\"c-1\\\"},"
+                    + "{\\\"field\\\":\\\"MONITOR_TYPE\\\",\\\"operator\\\":\\\"=\\\",\\\"value\\\":\\\"LOG_EVENTS\\\"}]\"",
+            // Names no monitor: a monitor id is never written with a leading zero.
+            ",\"conditionJson\":\"[{\\\"field\\\":\\\"MONITOR\\\",\\\"operator\\\":\\\"=\\\",\\\"value\\\":\\\"05\\\"}]\""})
+    void aRestrictedManagerCanStillCreateEveryOtherAction(String condition) {
+        servlet(true).createAction(body("Page everyone", condition));
+        actions.verify(() -> ActionService.createChecked(any(), eq(42), eq(true), any()));
+    }
+
+    /** The id in a create body is never used: it can't stand in for a stored action in any check. */
+    @Test
+    void aCreateIgnoresTheIdInItsBody() {
+        servlet(true).createAction("{\"id\":" + LOG_ACTION + ",\"name\":\"New\",\"actionType\":\"EMAIL\","
+                + "\"operationMode\":\"ON_PROBLEM\",\"enabled\":true}");
+        actions.verify(() -> ActionService.createChecked(org.mockito.ArgumentMatchers.argThat(a -> a.getId() == null),
+                eq(42), eq(true), any()));
     }
 
     @Test
-    void aRestrictedManagerCannotChangeAnActionThatCanReceiveLogAlertsFromEitherSide() {
-        assertForbidden(() -> servlet(true).updateAction(UNFILTERED, body("Page everyone", channelCondition())));
-        assertForbidden(() -> servlet(true).updateAction(CHANNEL_SCOPED, body("Channel team", "")));
-        assertForbidden(() -> servlet(true).updateAction(ESCALATION_TARGET, body("Escalation desk", channelCondition())));
-        actions.verify(() -> ActionService.update(anyInt(), any(), anyInt()), never());
+    void aRestrictedManagerCannotChangeAnActionThatNamesLogFromEitherSide() {
+        assertForbidden(() -> servlet(true).updateAction(LOG_ACTION, body("Log page", "")));
+        assertForbidden(() -> servlet(true).updateAction(UNFILTERED, body("Page everyone", logCondition())));
+        assertEquals(List.of(), written, "nothing written");
 
-        servlet(true).updateAction(CHANNEL_SCOPED, body("Channel team", channelCondition()));
-        servlet(false).updateAction(UNFILTERED, body("Page everyone", ""));
-        actions.verify(() -> ActionService.update(anyInt(), any(), eq(42)), times(2));
+        servlet(true).updateAction(UNFILTERED, body("Page everyone", ""));
+        servlet(true).updateAction(CHANNEL_SCOPED, body("Channel team", ""));
+        servlet(false).updateAction(LOG_ACTION, body("Log page", ""));
+        assertEquals(3, written.size());
     }
 
     @Test
-    void aRestrictedManagerCannotDeleteAnActionThatCanReceiveLogAlerts() {
-        assertForbidden(() -> servlet(true).removeAction(UNFILTERED));
-        assertForbidden(() -> servlet(true).removeAction(ESCALATION_TARGET));
-        actions.verify(() -> ActionService.delete(anyInt(), anyInt()), never());
+    void aRestrictedManagerCannotDeleteAnActionThatNamesLog() {
+        assertForbidden(() -> servlet(true).removeAction(LOG_ACTION));
+        assertEquals(List.of(), deleted, "nothing deleted");
 
-        servlet(true).removeAction(CHANNEL_SCOPED);
-        servlet(false).removeAction(UNFILTERED);
-        actions.verify(() -> ActionService.delete(CHANNEL_SCOPED, 42));
-        actions.verify(() -> ActionService.delete(UNFILTERED, 42));
+        servlet(true).removeAction(UNFILTERED);
+        servlet(true).removeAction(ESCALATION_TARGET);
+        servlet(false).removeAction(LOG_ACTION);
+        assertEquals(List.of(UNFILTERED, ESCALATION_TARGET, LOG_ACTION), deleted);
+        actions.verify(() -> ActionService.deleteChecked(anyInt(), eq(42), any()), times(4)); // the refused one too
     }
 
     @ParameterizedTest
     @ValueSource(strings = {
-            "{\"name\":\"Imported page\"}",
             "{\"name\":\"Imported page\",\"conditionJson\":\"[{\\\"field\\\":\\\"MONITOR\\\",\\\"operator\\\":\\\"IN\\\","
                     + "\\\"value\\\":[\\\"Log errors\\\"]}]\"}",
-            "{\"name\":\" page EVERYONE \",\"conditionJson\":\"" + "[{\\\"field\\\":\\\"CHANNEL\\\",\\\"operator\\\":"
-                    + "\\\"=\\\",\\\"value\\\":\\\"c-1\\\"}]\"}",
-            "{\"name\":\"Unreadable\",\"operationMode\":\"SOMETIMES\"}"})
-    void aRestrictedManagerCannotImportAnActionThatCanReceiveOrReplacesOneThatCan(String entry) {
+            "{\"name\":\" log PAGE \"}",
+            "{\"name\":\"Unreadable\",\"operationMode\":\"SOMETIMES\"}",
+            "{\"name\":\"Imported page\",\"conditionJson\":\"[{\\\"field\\\":\\\"MONITOR\\\",\\\"operator\\\":\\\"IN\\\","
+                    + "\\\"value\\\":[\\\"No such monitor\\\"]}]\"}"})
+    void aRestrictedManagersImportIsNeverRefusedWholeAndTheImportIsToldTheyAreRestricted(String entry) {
         String document = "{\"schemaVersion\":3,\"actions\":[" + entry + "]}";
-        assertForbidden(() -> servlet(true).importConfiguration(document));
-        imports.verify(() -> ExportImportService.importDocument(any(), anyInt()), never());
+        servlet(true).importConfiguration(document);
+        imports.verify(() -> ExportImportService.importDocument(any(), eq(42), eq(true)));
+        // The import skips such an entry by itself (RestrictedImportTest); the servlet reads none of them.
+        monitorRows.verify(() -> MonitorRepository.listMonitors(null, null, null, null), never());
+        actions.verify(ActionService::list, never());
 
         servlet(false).importConfiguration(document);
-        imports.verify(() -> ExportImportService.importDocument(any(), eq(42)));
-    }
-
-    @Test
-    void aRestrictedManagerCanImportChannelScopedActions() {
-        String channelEntry = "{\"name\":\"Channel team\",\"conditionJson\":\"[{\\\"field\\\":\\\"MONITOR\\\","
-                + "\\\"operator\\\":\\\"=\\\",\\\"value\\\":\\\"Inactivity\\\"}]\"}";
-        servlet(true).importConfiguration("{\"schemaVersion\":3,\"actions\":[" + channelEntry + "]}");
-        imports.verify(() -> ExportImportService.importDocument(any(), eq(42)));
-    }
-
-    @Test
-    void anImportReadsTheActionsAndMonitorsOnceForAllItsEntries() {
-        String entry = "{\"name\":\"Channel page %d\",\"conditionJson\":\"[{\\\"field\\\":\\\"CHANNEL\\\","
-                + "\\\"operator\\\":\\\"=\\\",\\\"value\\\":\\\"c-1\\\"}]\"}";
-        servlet(true).importConfiguration("{\"schemaVersion\":3,\"actions\":[" + String.format(entry, 1) + ","
-                + String.format(entry, 2) + "," + String.format(entry, 3) + "]}");
-        imports.verify(() -> ExportImportService.importDocument(any(), eq(42)));
-        actionRows.verify(() -> ActionRepository.listActions(null), times(1));
-        monitorRows.verify(() -> MonitorRepository.listMonitors(null, null, null, null), times(1));
-        actions.verify(ActionService::list, times(1));
-        monitorService.verify(MonitorService::list, times(1));
+        imports.verify(() -> ExportImportService.importDocument(any(), eq(42), eq(false)));
     }
 
     @Test
     void anExportForARestrictedManagerLeavesLogMonitorsOut() throws Exception {
-        stored.add(action(4, "Log page", "[{\"field\":\"MONITOR\",\"operator\":\"IN\",\"value\":[\"5\"]}]", null));
 
         JsonNode restricted = Json.mapper().readTree(servlet(true).exportConfiguration());
         assertEquals(List.of("Inactivity"), names(restricted.path("monitors")));
@@ -227,8 +249,8 @@ class ServerAlertActionAuthorizationTest {
         throw new AssertionError("no entry named " + name + " in " + entries);
     }
 
-    private static String channelCondition() {
-        return ",\"conditionJson\":" + Json.write(CHANNEL);
+    private static String logCondition() {
+        return ",\"conditionJson\":" + Json.write("[{\"field\":\"MONITOR_TYPE\",\"operator\":\"=\",\"value\":\"LOG_EVENTS\"}]");
     }
 
     private static String body(String name, String condition) {

@@ -19,6 +19,13 @@ const note = {
 const detail = { event: note, monitorName: 'Deploys', monitorType: 'LOG_EVENTS', channelName: 'Log',
     dispatches: [{ id: 1, actionId: 3, success: true, dispatchTime: '2026-11-21T10:00:01Z' }] };
 
+const UNFILTERED = { monitorId: '', from: '', to: '' };
+
+/* What the page's list request resolves to: the answer, tagged with the filters and page it was for. */
+function answerFor(filters, page, result) {
+    return { requested: JSON.stringify(mod.notificationParams(filters, page)), result };
+}
+
 /* Renders the page with its three useApi results in order: list, monitors, channels. */
 function renderPage(results) {
     const queue = [...results];
@@ -49,7 +56,7 @@ test('the Notifications list filters by monitor and date and shows its detail as
 
     const monitors = [{ id: 7, name: 'Deploys', monitorType: 'LOG_EVENTS' }, { id: 8, name: 'ADT', monitorType: 'INACTIVITY' }];
     const page = renderPage([
-        { data: { items: [note], total: 1 }, error: null, loading: false },
+        { data: answerFor(UNFILTERED, 0, { items: [note], total: 1 }), error: null, loading: false },
         { data: monitors, error: null, loading: false },
         { data: [], error: null, loading: false },
     ]);
@@ -89,12 +96,16 @@ test('the Notifications list pages through the results 25 at a time', () => {
     const state = [];
     /* Keeps the page's own state across renders; each render gets fresh list, monitors and channels results. */
     const render = (shown, total) => {
-        const results = [{ data: { items: items(shown), total }, error: null, loading: false },
-            { data: [], error: null, loading: false }, { data: [], error: null, loading: false }];
+        const results = [null, { data: [], error: null, loading: false }, { data: [], error: null, loading: false }];
         let k = 0;
         const original = React.useState;
         React.useState = (init) => {
-            if (init && typeof init === 'object' && 'loading' in init) return [results.shift(), () => {}];
+            if (init && typeof init === 'object' && 'loading' in init) {
+                const next = results.shift();
+                // The list's answer is for the filters and page the page holds now.
+                return [next || { data: answerFor(state[0], state[1], { items: items(shown), total }), error: null,
+                    loading: false }, () => {}];
+            }
             const i = k++;
             if (!(i in state)) state[i] = typeof init === 'function' ? init() : init;
             return [state[i], (v) => { state[i] = typeof v === 'function' ? v(state[i]) : v; }];
@@ -133,4 +144,40 @@ test('the Notifications list pages through the results 25 at a time', () => {
 
     tree = render(0, 0);
     assert.equal(nodes(range(tree).children).join(''), '0 of 0');
+});
+
+test('a filter change that fails or is still loading leaves none of the previous rows to click', () => {
+    const monitors = { data: [{ id: 7, name: 'Deploys', monitorType: 'LOG_EVENTS' }], error: null, loading: false };
+    const channels = { data: [], error: null, loading: false };
+    const previous = answerFor(UNFILTERED, 0, { items: [note], total: 1 });
+    const original = React.useState;
+    const renderWith = (filters, list) => {
+        const queue = [list, monitors, channels];
+        let first = true;
+        React.useState = (init) => {
+            if (init && typeof init === 'object' && 'loading' in init) return [queue.shift(), () => {}];
+            if (first) { first = false; return [filters, () => {}]; }
+            return [typeof init === 'function' ? init() : init, () => {}];
+        };
+        try {
+            return deep(mod.NotificationsPage());
+        } finally {
+            React.useState = original;
+        }
+    };
+    const rowsOf = (tree) => tree.filter((n) => n && n.type === 'tr' && n.props.onClick).length;
+    assert.equal(rowsOf(renderWith(UNFILTERED, { data: previous, error: null, loading: false })), 1);
+
+    const filtered = { monitorId: '7', from: '', to: '' };
+    const failed = renderWith(filtered, { data: previous, error: 'HTTP 500 Server Error', loading: false });
+    assert.equal(rowsOf(failed), 0, 'the previous filter\'s rows are gone');
+    assert.ok(nodes(failed).includes('HTTP 500 Server Error'));
+    assert.equal(nodes(failed).some((n) => typeof n === 'string' && /of 1$/.test(n)), false, 'and so is its count');
+
+    const loading = renderWith(filtered, { data: previous, error: null, loading: true });
+    assert.equal(rowsOf(loading), 0, 'nor while the new filter is loading');
+    assert.ok(nodes(loading).includes('Loading notifications…'));
+
+    const refreshing = renderWith(UNFILTERED, { data: previous, error: null, loading: true });
+    assert.equal(rowsOf(refreshing), 1, 'a refresh of the same filter keeps its rows');
 });

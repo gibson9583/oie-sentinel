@@ -210,8 +210,11 @@ public class TriggerEvaluatorJob implements Job {
             if (!SentinelLeadership.recheckFence(fence)) return;
             try {
                 evaluateMonitor(monitor, now, fence, settings);
-            } catch (Exception e) {
-                log.error("Evaluation failed for monitor {} ({})", monitor.getId(), monitor.getName(), e);
+            } catch (VirtualMachineError fatal) {
+                throw fatal;
+            } catch (Throwable t) {
+                // One monitor's failure, an Error included, doesn't end the tick for the others.
+                log.error("Evaluation failed for monitor {} ({})", monitor.getId(), monitor.getName(), t);
             }
         }
 
@@ -729,6 +732,35 @@ public class TriggerEvaluatorJob implements Job {
         state.setConsecutiveBreachCount(0);
         // openAlertEventId intentionally retained — see applyOutcome Javadoc.
         stillOpenPass(monitor, state, afterCommit);
+    }
+
+    /**
+     * A tick that judged nothing new, for a Log monitor whose counts haven't
+     * moved: no breach or OK is counted, but an open problem still gets its
+     * still-open pass (repeats and escalation), and one that clears after a
+     * set time clears when that time is up. Its trigger then reads as the
+     * last judged verdict did: OK after an OK, otherwise no data.
+     */
+    static void stillOpen(Monitor monitor, ProblemSubject subject, Instant now, LeaseFence fence) {
+        AlertLifecycleTransaction.execute(fence, afterCommit -> {
+            TriggerState state = subject.loadTriggerState(monitor.getId(), null);
+            if (state == null || state.getOpenAlertEventId() == null) {
+                return;
+            }
+            if (!LogMonitorEvaluation.timedOut(monitor, state, now)) {
+                stillOpenPass(monitor, state, afterCommit);
+                return;
+            }
+            resolveOpenAlert(monitor, state, null, now, afterCommit);
+            TriggerStatus next = "OK".equals(LogMonitorEvaluation.valueField(state.getLastValueJson(), "verdict"))
+                    ? TriggerStatus.OK : TriggerStatus.INSUFFICIENT_DATA;
+            if (state.getState() != next) {
+                state.setLastChangeTime(now);
+            }
+            state.setState(next);
+            state.setConsecutiveBreachCount(0);
+            TriggerStateRepository.updateTriggerState(state);
+        });
     }
 
     /**

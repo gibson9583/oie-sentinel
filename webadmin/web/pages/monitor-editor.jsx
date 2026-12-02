@@ -16,7 +16,7 @@ import {
 import { seedConfigs, buildConfig } from './monitor-config.js';
 import { ConfigFields } from './monitor-config-fields.jsx';
 import { MonitorHistoryPanel } from './monitor-history.jsx';
-import { LOG_PREVIEW_HINT, normalizeLogConfig } from './log-monitor-fields.jsx';
+import { LOG_PREVIEW_HINT, normalizeLogConfig, fieldId } from './log-monitor-fields.jsx';
 
 const React = platform.React;
 
@@ -51,13 +51,13 @@ function showTestResult(name, result) {
 /* ---- kind, type and scope ----------------------------------------------- */
 
 /** Kind first, then a type of that kind. Log has one type, so it is preselected. */
-function KindAndType({ kind, monitorType, locked, onKind, onType }) {
+function KindAndType({ idp, kind, monitorType, locked, onKind, onType }) {
     const meta = MONITOR_KINDS.find((k) => k.key === kind) || MONITOR_KINDS[0];
     return (
         <>
             <div className="field">
-                <label>Kind</label>
-                <select value={kind} disabled={locked} onChange={(e) => onKind(e.target.value)}>
+                <label htmlFor={fieldId(idp, 'Kind')}>Kind</label>
+                <select id={fieldId(idp, 'Kind')} value={kind} disabled={locked} onChange={(e) => onKind(e.target.value)}>
                     {MONITOR_KINDS.map((k) => <option key={k.key} value={k.key}>{k.label}</option>)}
                 </select>
                 <div className="hint">
@@ -66,8 +66,8 @@ function KindAndType({ kind, monitorType, locked, onKind, onType }) {
                 </div>
             </div>
             <div className="field">
-                <label>Type</label>
-                <select value={monitorType} onChange={(e) => onType(e.target.value)}>
+                <label htmlFor={fieldId(idp, 'Type')}>Type</label>
+                <select id={fieldId(idp, 'Type')} value={monitorType} onChange={(e) => onType(e.target.value)}>
                     {MONITOR_TYPE_ORDER.filter((t) => monitorKind(t) === kind).map((t) => (
                         <option key={t} value={t}>{MONITOR_TYPE_META[t].label}</option>
                     ))}
@@ -79,7 +79,7 @@ function KindAndType({ kind, monitorType, locked, onKind, onType }) {
 }
 
 /** A Log monitor watches no channel; its scope is always ALL. */
-function ScopeField({ kind, scopeType, scopeId, setScopeType, setScopeId, channels, groups, tags }) {
+function ScopeField({ idp, kind, scopeType, scopeId, setScopeType, setScopeId, channels, groups, tags }) {
     if (kind === 'LOG') {
         return (
             <div className="field span-2">
@@ -92,10 +92,11 @@ function ScopeField({ kind, scopeType, scopeId, setScopeType, setScopeId, channe
         <div className="field span-2">
             <label>Scope</label>
             <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-                <div className="segpill">
+                <div className="segpill" role="group" aria-label="Scope">
                     {SCOPE_TYPES.map((s) => (
                         <button key={s.key} type="button"
                             className={scopeType === s.key ? 'on' : ''}
+                            aria-pressed={scopeType === s.key}
                             onClick={() => {
                                 if (scopeType !== s.key) { setScopeType(s.key); setScopeId(''); }
                             }}>
@@ -104,15 +105,15 @@ function ScopeField({ kind, scopeType, scopeId, setScopeType, setScopeId, channe
                     ))}
                 </div>
                 {scopeType === 'CHANNEL' ? (
-                    <ChannelPicker value={scopeId} channels={channels}
+                    <ChannelPicker value={scopeId} channels={channels} ariaLabel="Channel"
                         emptyLabel="Select a channel…" onChange={setScopeId} />
                 ) : null}
                 {scopeType === 'GROUP' ? (
-                    <ChannelGroupPicker value={scopeId} groups={groups}
+                    <ChannelGroupPicker value={scopeId} groups={groups} ariaLabel="Channel group"
                         emptyLabel="Select a group…" onChange={setScopeId} />
                 ) : null}
                 {scopeType === 'TAG' ? (
-                    <TagPicker value={scopeId} tags={tags}
+                    <TagPicker value={scopeId} tags={tags} ariaLabel="Channel tag"
                         emptyLabel="Select a tag…" onChange={setScopeId} />
                 ) : null}
             </div>
@@ -125,6 +126,8 @@ function ScopeField({ kind, scopeType, scopeId, setScopeType, setScopeId, channe
 
 export function MonitorEditor({ monitor, monitors, channels, groups, tags, manage, onClose, onChanged }) {
     const isNew = !monitor;
+    // Prefix for every control id, so two editors on one page never share one.
+    const idp = `sn-monitor-${React.useId()}`;
     const [name, setName] = React.useState((monitor && monitor.name) || '');
     const [description, setDescription] = React.useState((monitor && monitor.description) || '');
     const [runbookUrl, setRunbookUrl] = React.useState((monitor && monitor.runbookUrl) || '');
@@ -269,21 +272,21 @@ export function MonitorEditor({ monitor, monitors, channels, groups, tags, manag
                 ) : null}
                 <fieldset disabled={!manage} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
                     <div className="form-grid">
-                        <KindAndType kind={kind} monitorType={monitorType} locked={!isNew}
+                        <KindAndType idp={idp} kind={kind} monitorType={monitorType} locked={!isNew}
                             onKind={changeKind} onType={setMonitorType} />
                         <div className="field span-2">
-                            <label>Name</label>
-                            <input value={name} onChange={(e) => setName(e.target.value)}
+                            <label htmlFor={fieldId(idp, 'Name')}>Name</label>
+                            <input id={fieldId(idp, 'Name')} value={name} onChange={(e) => setName(e.target.value)}
                                 placeholder="e.g. ADT feed inactivity" />
                         </div>
                         <div className="field span-2">
-                            <label>Description</label>
-                            <input value={description} onChange={(e) => setDescription(e.target.value)}
+                            <label htmlFor={fieldId(idp, 'Description')}>Description</label>
+                            <input id={fieldId(idp, 'Description')} value={description} onChange={(e) => setDescription(e.target.value)}
                                 placeholder="Optional operator notes" />
                         </div>
                         <div className="field span-2">
-                            <label>Runbook URL</label>
-                            <input type="url" value={runbookUrl}
+                            <label htmlFor={fieldId(idp, 'Runbook URL')}>Runbook URL</label>
+                            <input id={fieldId(idp, 'Runbook URL')} type="url" value={runbookUrl}
                                 onChange={(e) => setRunbookUrl(e.target.value)}
                                 placeholder="https://wiki.example.org/runbooks/adt-inactivity" />
                             <div className="hint">
@@ -291,13 +294,13 @@ export function MonitorEditor({ monitor, monitors, channels, groups, tags, manag
                                 notification; must be an absolute http:// or https:// link.
                             </div>
                         </div>
-                        <ScopeField kind={kind} scopeType={scopeType} scopeId={scopeId}
+                        <ScopeField idp={idp} kind={kind} scopeType={scopeType} scopeId={scopeId}
                             setScopeType={setScopeType} setScopeId={setScopeId}
                             channels={channels} groups={groups} tags={tags} />
                         <div className="field">
-                            <label>Severity</label>
+                            <label htmlFor={fieldId(idp, 'Severity')}>Severity</label>
                             <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                                <select value={severity} onChange={(e) => setSeverity(e.target.value)}>
+                                <select id={fieldId(idp, 'Severity')} value={severity} onChange={(e) => setSeverity(e.target.value)}>
                                     {SEVERITY_ORDER.map((s) => (
                                         <option key={s} value={s}>{SEVERITY_META[s].label}</option>
                                     ))}
@@ -306,8 +309,8 @@ export function MonitorEditor({ monitor, monitors, channels, groups, tags, manag
                             </div>
                         </div>
                         <div className="field">
-                            <label>Min consecutive breaches</label>
-                            <input type="number" min="1" step="1" value={minBreaches}
+                            <label htmlFor={fieldId(idp, 'Min consecutive breaches')}>Min consecutive breaches</label>
+                            <input id={fieldId(idp, 'Min consecutive breaches')} type="number" min="1" step="1" value={minBreaches}
                                 onChange={(e) => setMinBreaches(e.target.value)} />
                             <div className="hint">
                                 {!notifies ? 'Ticks the condition must hold before a problem opens.'
@@ -316,8 +319,8 @@ export function MonitorEditor({ monitor, monitors, channels, groups, tags, manag
                             </div>
                         </div>
                         <div className="field">
-                            <label>Suppressed by</label>
-                            <select value={suppressedBy} onChange={(e) => setSuppressedBy(e.target.value)}>
+                            <label htmlFor={fieldId(idp, 'Suppressed by')}>Suppressed by</label>
+                            <select id={fieldId(idp, 'Suppressed by')} value={suppressedBy} onChange={(e) => setSuppressedBy(e.target.value)}>
                                 <option value="">None</option>
                                 {others.map((m) => (
                                     <option key={m.id} value={String(m.id)}>{m.name}</option>
@@ -349,7 +352,7 @@ export function MonitorEditor({ monitor, monitors, channels, groups, tags, manag
                     <div className="sn-tile-label" style={{ marginBottom: 8 }}>
                         {(MONITOR_TYPE_META[monitorType] || { label: monitorType }).label} settings
                     </div>
-                    <ConfigFields type={monitorType} cfg={cfg} setCfg={setCfg} />
+                    <ConfigFields type={monitorType} cfg={cfg} setCfg={setCfg} idp={idp} />
                 </fieldset>
             </div>
             <div className="panel-body"

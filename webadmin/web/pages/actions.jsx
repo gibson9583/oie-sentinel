@@ -169,6 +169,10 @@ function NullableNumberInput({ value, onChange, min, placeholder }) {
     );
 }
 
+/** Where Log alerts go: only to actions that name Log, never to one with a channel condition. */
+export const LOG_ROUTING_HINT = 'Log alerts reach only actions with a Monitor type = Log lines or a Log monitor '
+    + 'condition, and never one with a channel condition.';
+
 /** Uppercase dim section divider inside the editor (no new global CSS). */
 function SectionLabel({ children }) {
     return (
@@ -610,10 +614,10 @@ function ActionEditor({ action, actions, manage, onClose, onSaved }) {
     // Escalation targets: every OTHER action. Self is excluded because the
     // dispatcher refuses a self-escalation anyway (it would be an immediate
     // one-link cycle), so offering it would only let someone configure a
-    // no-op. A stored target that is no longer in the list — the id carries
-    // no foreign key, so the action it points at can simply have been
-    // deleted — is re-added below as a flagged option rather than silently
-    // dropped on the next save.
+    // no-op. A stored target that is no longer in the list — deleting an
+    // action stores the negative of its id here, and the id carries no
+    // foreign key — is re-added below as a flagged option rather than
+    // silently dropped on the next save.
     const escalationTargets = (Array.isArray(actions) ? actions : [])
         .filter((a) => a && a.id != null && !(existing && a.id === action.id))
         .slice()
@@ -797,7 +801,7 @@ function ActionEditor({ action, actions, manage, onClose, onSaved }) {
                                 ))}
                                 {targetMissing ? (
                                     <option value={String(escalateToActionId)}>
-                                        {`#${escalateToActionId} — action no longer exists`}
+                                        {`#${Math.abs(escalateToActionId)} — action no longer exists`}
                                     </option>
                                 ) : null}
                             </select>
@@ -814,8 +818,11 @@ function ActionEditor({ action, actions, manage, onClose, onSaved }) {
                                         until you pick another.{' '}
                                     </span>
                                 ) : null}
-                                A disabled target never fires; the target sends under its own
-                                conditions and limits.
+                                A disabled target never fires. A channel problem reaches the
+                                target whatever the target's own conditions say. A Log problem
+                                reaches it only if its conditions name Log, and the chain stops at
+                                the first target that doesn't. The target's own storm control
+                                limits apply.
                             </div>
                         </div>
                         <div className="field span-2">
@@ -829,8 +836,8 @@ function ActionEditor({ action, actions, manage, onClose, onSaved }) {
                     <SectionLabel>Conditions</SectionLabel>
                     <ConditionBuilder value={conditions} onChange={setConditions} />
                     <div className="sn-hint">
-                        All rows must match (AND); with no rows the action fires for every event
-                        its mode covers.
+                        All rows must match (AND); with no rows the action fires for every channel
+                        event its mode covers. {LOG_ROUTING_HINT}
                     </div>
 
                     <SectionLabel>Delivery — {typeMeta.label}</SectionLabel>

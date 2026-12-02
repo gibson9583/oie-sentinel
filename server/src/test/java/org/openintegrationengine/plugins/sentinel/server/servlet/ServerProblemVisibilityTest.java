@@ -171,23 +171,41 @@ class ServerProblemVisibilityTest {
         assertFalse(servlet.redactionAskedAboutNull);
     }
 
+    /**
+     * A restricted caller can't create a Log monitor or turn one into one, and
+     * a Log monitor's id is answered exactly as an id no monitor has: 404 with
+     * the same text, for a change, an enable and a delete. A suppression goes
+     * to the service, told the caller is restricted (RestrictedWriteAnswerTest).
+     */
     @Test
-    void aRestrictedCallerCannotCreateChangeEnableDeleteOrImportALogMonitor() {
+    void aRestrictedCallerCannotCreateALogMonitorAndALogMonitorsIdAnswersAsAMissingOne() {
         RestrictedServlet servlet = servlet(true);
         try (MockedStatic<MonitorService> service = monitorService();
                 MockedStatic<ExportImportService> imports = imports()) {
             assertForbidden(() -> servlet.createMonitor(LOG_BODY));
-            assertForbidden(() -> servlet.updateMonitor(5, CHANNEL_BODY));
             assertForbidden(() -> servlet.updateMonitor(6, LOG_BODY));
-            assertForbidden(() -> servlet.setMonitorEnabled(5, false));
-            assertForbidden(() -> servlet.removeMonitor(5));
-            assertForbidden(() -> servlet.importConfiguration("{\"schemaVersion\":2,\"monitors\":["
-                    + CHANNEL_BODY + "," + LOG_BODY + "]}"));
-            service.verify(() -> MonitorService.create(any(), anyInt()), never());
-            service.verify(() -> MonitorService.update(anyInt(), any(), anyInt()), never());
+            for (int id : new int[] {5, 99}) {
+                assertNotFound("No monitor with id " + id, () -> servlet.updateMonitor(id, CHANNEL_BODY));
+                assertNotFound("No monitor with id " + id, () -> servlet.setMonitorEnabled(id, false));
+                assertNotFound("No monitor with id " + id, () -> servlet.removeMonitor(id));
+            }
+            service.verify(() -> MonitorService.create(any(), anyInt(), anyBoolean()), never());
+            service.verify(() -> MonitorService.update(anyInt(), any(), anyInt(), anyBoolean()), never());
             service.verify(() -> MonitorService.setEnabled(anyInt(), anyBoolean(), anyInt()), never());
             service.verify(() -> MonitorService.delete(anyInt(), anyInt()), never());
-            imports.verify(() -> ExportImportService.importDocument(any(), anyInt()), never());
+            String underLog = CHANNEL_BODY.replace("{", "{\"suppressedByMonitorId\":5,");
+            servlet.createMonitor(underLog);
+            servlet.updateMonitor(6, underLog);
+            service.verify(() -> MonitorService.create(any(), eq(42), eq(true)));
+            service.verify(() -> MonitorService.update(eq(6), any(), eq(42), eq(true)));
+
+            // The import skips what touches Log entry by entry, told the caller is restricted.
+            servlet.importConfiguration("{\"schemaVersion\":2,\"monitors\":[" + CHANNEL_BODY + "," + LOG_BODY + "]}");
+            imports.verify(() -> ExportImportService.importDocument(any(), eq(42), eq(true)));
+
+            // Control: an unrestricted caller's save tells the service so.
+            servlet(false).createMonitor(underLog);
+            service.verify(() -> MonitorService.create(any(), eq(42), eq(false)));
         }
     }
 
@@ -206,49 +224,31 @@ class ServerProblemVisibilityTest {
             unrestricted.setMonitorEnabled(5, false);
             unrestricted.removeMonitor(5);
             unrestricted.importConfiguration("{\"schemaVersion\":2,\"monitors\":[" + LOG_BODY + "]}");
-            service.verify(() -> MonitorService.create(any(), eq(42)), org.mockito.Mockito.times(2));
-            service.verify(() -> MonitorService.update(anyInt(), any(), eq(42)), org.mockito.Mockito.times(3));
+            service.verify(() -> MonitorService.create(any(), eq(42), anyBoolean()), org.mockito.Mockito.times(2));
+            service.verify(() -> MonitorService.update(anyInt(), any(), eq(42), anyBoolean()),
+                    org.mockito.Mockito.times(3));
             service.verify(() -> MonitorService.setEnabled(5, false, 42));
             service.verify(() -> MonitorService.delete(5, 42));
-            imports.verify(() -> ExportImportService.importDocument(any(), eq(42)), org.mockito.Mockito.times(2));
+            imports.verify(() -> ExportImportService.importDocument(any(), eq(42), eq(true)));
+            imports.verify(() -> ExportImportService.importDocument(any(), eq(42), eq(false)));
         }
     }
 
-    /** Spellings Jackson reads as LOG_EVENTS: the ordinal, the ordinal as text, the name with a space, the name. */
+    /**
+     * Whatever an import holds, the servlet refuses none of it for a restricted
+     * caller: the import skips each entry that touches Log on its own (see
+     * RestrictedImportTest), so one entry never refuses the whole document.
+     */
     @ParameterizedTest
-    @ValueSource(strings = {"7", "\"7\"", "\" LOG_EVENTS\"", "\"LOG_EVENTS\""})
-    void aRestrictedCallerCannotImportALogMonitorUnderAnySpellingTheImportReads(String monitorType) throws Exception {
-        String entry = "{\"name\":\"Log errors\",\"monitorType\":" + monitorType + ",\"scopeType\":\"ALL\"}";
-        assertEquals(MonitorType.LOG_EVENTS, Json.mapper().treeToValue(tree(entry), Monitor.class).getMonitorType(),
-                "premise: the import's parser reads this spelling as a Log monitor");
-        RestrictedServlet restricted = servlet(true);
+    @ValueSource(strings = {"{\"name\":\"x\",\"monitorType\":7}", "{\"name\":\"x\",\"monitorType\":\"NOPE\"}",
+            "{\"name\":\"x\"}", "7", "null"})
+    void aRestrictedCallersImportGoesToTheImportWhicheverEntriesItHolds(String entry) {
         try (MockedStatic<MonitorService> service = monitorService();
                 MockedStatic<ExportImportService> imports = imports()) {
-            assertForbidden(() -> restricted.importConfiguration(document(CHANNEL_BODY, entry)));
-            imports.verify(() -> ExportImportService.importDocument(any(), anyInt()), never());
-            service.verify(() -> MonitorService.create(any(), anyInt()), never());
-            service.verify(() -> MonitorService.update(anyInt(), any(), anyInt()), never());
-
-            // Controls: the same caller imports the channel monitor alone; an unrestricted caller imports both.
-            restricted.importConfiguration(document(CHANNEL_BODY));
+            servlet(true).importConfiguration(document(CHANNEL_BODY, entry));
+            imports.verify(() -> ExportImportService.importDocument(any(), eq(42), eq(true)));
             servlet(false).importConfiguration(document(CHANNEL_BODY, entry));
-            imports.verify(() -> ExportImportService.importDocument(any(), eq(42)), times(2));
-        }
-    }
-
-    /** Entries whose type the import's parser cannot read: unknown, missing, not text, or not a monitor at all. */
-    @ParameterizedTest
-    @ValueSource(strings = {"{\"name\":\"x\",\"monitorType\":\"NOPE\"}", "{\"name\":\"x\"}",
-            "{\"name\":\"x\",\"monitorType\":{}}", "{\"name\":\"x\",\"monitorType\":null}", "7", "null"})
-    void aRestrictedCallersImportIsRefusedWhenAnEntrysTypeCannotBeRead(String entry) {
-        try (MockedStatic<MonitorService> service = monitorService();
-                MockedStatic<ExportImportService> imports = imports()) {
-            assertForbidden(() -> servlet(true).importConfiguration(document(CHANNEL_BODY, entry)));
-            imports.verify(() -> ExportImportService.importDocument(any(), anyInt()), never());
-
-            // Control: an unrestricted caller's import goes ahead and the import reports the entry itself.
-            servlet(false).importConfiguration(document(CHANNEL_BODY, entry));
-            imports.verify(() -> ExportImportService.importDocument(any(), eq(42)));
+            imports.verify(() -> ExportImportService.importDocument(any(), eq(42), eq(false)));
         }
     }
 
@@ -292,8 +292,13 @@ class ServerProblemVisibilityTest {
         MockedStatic<MonitorService> service = mockStatic(MonitorService.class);
         service.when(() -> MonitorService.get(5)).thenReturn(log);
         service.when(() -> MonitorService.get(6)).thenReturn(channel);
-        service.when(() -> MonitorService.create(any(), anyInt())).thenAnswer(call -> call.getArgument(0));
-        service.when(() -> MonitorService.update(anyInt(), any(), anyInt())).thenAnswer(call -> call.getArgument(1));
+        service.when(() -> MonitorService.create(any(), anyInt(), anyBoolean())).thenAnswer(call -> call.getArgument(0));
+        service.when(() -> MonitorService.update(anyInt(), any(), anyInt(), anyBoolean()))
+                .thenAnswer(call -> call.getArgument(1));
+        service.when(() -> MonitorService.notFound(anyInt())).thenCallRealMethod();
+        service.when(() -> MonitorService.get(99)).thenAnswer(call -> {
+            throw MonitorService.notFound(99); // what the real service answers for an id no monitor has
+        });
         return service;
     }
 
@@ -305,6 +310,12 @@ class ServerProblemVisibilityTest {
 
     private static String document(String... monitors) {
         return "{\"schemaVersion\":2,\"monitors\":[" + String.join(",", monitors) + "]}";
+    }
+
+    private static void assertNotFound(String text, org.junit.jupiter.api.function.Executable request) {
+        MirthApiException failure = assertThrows(MirthApiException.class, request);
+        assertEquals(404, failure.getResponse().getStatus());
+        assertEquals(text, failure.getResponse().getEntity());
     }
 
     private static void assertForbidden(org.junit.jupiter.api.function.Executable request) {

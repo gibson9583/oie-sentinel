@@ -14,6 +14,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.SortedMap;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 import org.quartz.DisallowConcurrentExecution;
 import org.quartz.Job;
@@ -28,11 +30,13 @@ import org.openintegrationengine.plugins.sentinel.server.db.MatchSample;
 import org.openintegrationengine.plugins.sentinel.server.db.MatchSampleRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.MonitorRepository;
 import org.openintegrationengine.plugins.sentinel.server.engine.SentinelLeadership;
+import org.openintegrationengine.plugins.sentinel.server.engine.SentinelScheduler;
 import org.openintegrationengine.plugins.sentinel.server.service.SettingsService;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertEvent;
 import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
 import org.openintegrationengine.plugins.sentinel.shared.model.MonitorType;
+import org.openintegrationengine.plugins.sentinel.shared.model.SentinelSettings;
 
 /**
  * Writes this node's Log monitor counts to {@code sentinel_match_sample}, one
@@ -42,7 +46,11 @@ import org.openintegrationengine.plugins.sentinel.shared.model.MonitorType;
  * leader's evaluator sums the nodes, and the leader's outbox pass delivers
  * the notifications.
  *
- * <p>A row, zero counts included, says "this node watched". It is marked
+ * <p>A row, zero counts included, says "this node watched". Its time is where
+ * the node's counting has reached, not when it was written: the oldest line
+ * still queued or being checked, at most a second before the flush (see
+ * {@link LogPipeline#coveredThrough}), so a window never ends after a line
+ * that is still waiting. It is marked
  * incomplete when lines may have gone uncounted in its interval (see
  * {@link LogPipeline#takeComplete()}, plus timed-out pattern checks and a
  * detached appender or stuck matcher). After a failed write, everything
@@ -56,7 +64,11 @@ import org.openintegrationengine.plugins.sentinel.shared.model.MonitorType;
  * ISO-8601 UTC with milliseconds. Each row also stores its count per second
  * of the lines' own time, a JSON object of epoch second to count, so the
  * evaluator can tell which lines fall inside a window even when a row was
- * written late.</p>
+ * written late. An incomplete row adds {@code until} there: the moment, in
+ * epoch milliseconds, after this run drained and took its completeness, by
+ * which any line it lost had been logged. A row without per-second counts
+ * adds it too: every line it holds had been matched by then, and a line
+ * matched after the run took its time can be newer than the row's time.</p>
  */
 @DisallowConcurrentExecution
 public class LogMatchFlushJob implements Job {
@@ -80,6 +92,15 @@ public class LogMatchFlushJob implements Job {
     }
 
     static void flush(LogPipeline pipeline, String nodeId) {
+        flush(pipeline, nodeId, Instant::now);
+    }
+
+    /** @param clock when the flush happens, for tests that play time out */
+    static void flush(LogPipeline pipeline, String nodeId, Supplier<Instant> clock) {
+        // Read before the monitors: a monitor saved after they were listed is
+        // counted under its old definition until the next flush, and this
+        // flush's rows, stamped before that save, never count under the new one.
+        Instant now = clock.get();
         try {
             if (LogEventAppender.ensureAttached()) {
                 pipeline.markIncomplete();
@@ -99,13 +120,17 @@ public class LogMatchFlushJob implements Job {
             reportProblems(pipeline, nodeId);
             return;
         }
-        pipeline.refresh(monitors);
-        // A save resizes only the node that served it; every node applies the stored capacity here.
-        int capacity = SettingsService.get().getLogQueueCapacity();
+        // Read again after the listing: a save the listing saw happened before now.
+        pipeline.refresh(monitors, clock.get().toEpochMilli());
+        // A save resizes and reschedules only the node that served it; every node
+        // applies the stored queue capacity and collector interval here.
+        SentinelSettings settings = SettingsService.get();
+        int capacity = settings.getLogQueueCapacity();
         if (capacity != pipeline.queue().capacity()) {
             pipeline.resize(capacity);
         }
-        reportProblems(pipeline, nodeId);
+        // Read again under the scheduler's lock, so a save in between isn't undone.
+        SentinelScheduler.getInstance().followLogFlushInterval(() -> SettingsService.get().getCollectorIntervalSeconds());
 
         String notCounting = pipeline.notCountingReason();
         if (!Objects.equals(notCounting, lastNotCounting)) {
@@ -114,8 +139,13 @@ public class LogMatchFlushJob implements Job {
                 log.warn("Node {} marks its Log monitor counts incomplete until this clears: {}", nodeId, notCounting);
             }
         }
-        boolean complete = pipeline.takeComplete() && notCounting == null;
-        write(pipeline.counter(), monitors, nodeId, complete, false);
+        // Taken after the drain: a loss recorded any later is of a line still
+        // queued or being checked then, so no older than this row's time, and
+        // the next row's interval holds it.
+        write(pipeline, monitors, nodeId, () -> {
+            reportProblems(pipeline, nodeId);
+            return pipeline.takeComplete() && pipeline.notCountingReason() == null;
+        }, false, now, clock);
     }
 
     /**
@@ -127,6 +157,7 @@ public class LogMatchFlushJob implements Job {
      * row's time were not counted.
      */
     static void flushOnStop(LogPipeline pipeline, String nodeId) {
+        Instant now = Instant.now();
         List<Monitor> monitors;
         try {
             monitors = MonitorRepository.listMonitors(null, MonitorType.LOG_EVENTS, Boolean.TRUE, null);
@@ -135,29 +166,56 @@ public class LogMatchFlushJob implements Job {
                     e);
             return;
         }
-        pipeline.refresh(monitors);
+        pipeline.refresh(monitors, Instant.now().toEpochMilli());
         reportProblems(pipeline, nodeId);
-        write(pipeline.counter(), monitors, nodeId, false, true);
+        write(pipeline, monitors, nodeId, () -> false, true, now, Instant::now);
     }
 
-    private static void write(LogMatchCounter counter, List<Monitor> monitors, String nodeId, boolean complete,
-            boolean stopping) {
+    /**
+     * A monitor's row time: where counting has reached, but never before the
+     * save of the definition it counts. The evaluator leaves out rows from
+     * before the save, and the counter counts no line logged before it, so a
+     * row written within a second of the save (the next run straight after
+     * an overrun) would otherwise hide lines logged since.
+     */
+    static Instant stamp(Instant covered, Monitor monitor) {
+        Instant saved = monitor == null ? null : monitor.getUpdatedTime();
+        return saved != null && saved.isAfter(covered) ? saved : covered;
+    }
+
+    private static void write(LogPipeline pipeline, List<Monitor> monitors, String nodeId,
+            BooleanSupplier takeComplete, boolean stopping, Instant now, Supplier<Instant> clock) {
+        LogMatchCounter counter = pipeline.counter();
+        // Before the drain: what isn't drained now is still pending, so no older than this.
+        Instant covered = pipeline.coveredThrough(now);
         Map<Integer, LogMatchCounter.Drained> drained = counter.drain();
+        boolean complete = takeComplete.getAsBoolean();
+        // After the drain and the completeness: a line this run lost (dropped,
+        // timed out, not checked after an internal error, missed while the
+        // appender was away, or before a new definition was loaded) was logged
+        // after the node's previous row and no later than this.
+        long until = clock.get().toEpochMilli();
         if (drained.isEmpty()) {
             return;
         }
-        // After the drain, so no counted line is later than its row.
-        Instant now = Instant.now();
         List<MatchSample> samples = new ArrayList<>(drained.size());
         List<AlertEvent> notifications = new ArrayList<>();
         Map<Integer, Monitor> byId = new HashMap<>();
         monitors.forEach(monitor -> byId.put(monitor.getId(), monitor));
         for (Map.Entry<Integer, LogMatchCounter.Drained> entry : drained.entrySet()) {
             LogMatchCounter.Drained value = entry.getValue();
-            samples.add(new MatchSample(null, nodeId, entry.getKey(), null, now, value.count(),
-                    value.samples().isEmpty() ? null : samplesJson(value.samples(), nodeId),
-                    complete && value.complete(), secondCountsJson(value.seconds())));
             Monitor monitor = byId.get(entry.getKey());
+            Instant stamp = stamp(covered, monitor);
+            // A matcher backlog holds the row's time back; when it does, the row says when it was written,
+            // so the node still counts as writing.
+            Long written = stamp.toEpochMilli() < now.toEpochMilli() - LogPipeline.APPENDER_MARGIN_MILLIS
+                    ? now.toEpochMilli() : null;
+            // The drain's moment, for an incomplete row and for one without per-second counts.
+            Long drainedAt = complete && value.complete() && value.seconds() != null ? null : until;
+            samples.add(new MatchSample(null, nodeId, entry.getKey(), null, stamp, value.count(),
+                    value.samples().isEmpty() ? null : samplesJson(value.samples(), nodeId),
+                    complete && value.complete(),
+                    secondCountsJson(value.seconds(), drainedAt, written)));
             LogEventsConfig config = monitor == null ? null
                     : LogEventsConfig.lenient(monitor.getId(), monitor.getConfigJson());
             if (config != null && config.notifiesEachOccurrence()) {
@@ -203,13 +261,41 @@ public class LogMatchFlushJob implements Job {
      *         counts (more than {@link LogMatchCounter#MAX_SECONDS} seconds)
      */
     static String secondCountsJson(SortedMap<Long, Long> seconds) {
-        if (seconds == null || seconds.isEmpty()) {
+        return secondCountsJson(seconds, null, null);
+    }
+
+    /**
+     * The row's count per second, and for an incomplete row, {@code until}:
+     * the latest moment, in epoch milliseconds, a line its count is missing
+     * could have been logged. Lost lines may be newer than the row's time,
+     * which is only where counting had reached. A row without per-second
+     * counts keeps {@code until} too: every line it holds had been matched by
+     * then. And {@code written}, when a
+     * matcher backlog held the row's time back more than the appender margin
+     * behind its write: when it was written, in epoch milliseconds.
+     */
+    static String secondCountsJson(SortedMap<Long, Long> seconds, Long until, Long written) {
+        if ((seconds == null || seconds.isEmpty()) && until == null && written == null) {
             return null;
         }
         ObjectNode counts = Json.mapper().createObjectNode();
-        seconds.forEach((second, count) -> counts.put(String.valueOf(second), count));
+        if (seconds != null) {
+            seconds.forEach((second, count) -> counts.put(String.valueOf(second), count));
+        }
+        if (until != null) {
+            counts.put(UNTIL, until);
+        }
+        if (written != null) {
+            counts.put(WRITTEN, written);
+        }
         return Json.write(counts);
     }
+
+    /** The key of the drain's moment among the per-second counts of an incomplete row or one without them. */
+    public static final String UNTIL = "until";
+
+    /** The key of a backlogged row's write time among its per-second counts. */
+    public static final String WRITTEN = "written";
 
     static String samplesJson(List<LogMatchCounter.MatchedLine> lines, String nodeId) {
         return Json.write(toJson(lines, nodeId));

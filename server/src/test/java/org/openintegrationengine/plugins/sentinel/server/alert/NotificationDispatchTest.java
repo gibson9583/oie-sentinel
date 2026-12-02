@@ -6,6 +6,7 @@
 package org.openintegrationengine.plugins.sentinel.server.alert;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -138,13 +139,63 @@ class NotificationDispatchTest {
         alerts.verify(() -> AlertEventRepository.setProblemPending(anyLong(), anyBoolean()), never());
     }
 
+    /**
+     * Storm control holds a notification as it holds a problem: past the
+     * ceiling nothing is sent, the notification stays pending, and once the
+     * ceiling clears each action gets it on its own, once.
+     */
     @Test
-    void aSilentCeilingCountsTheNotificationAsAccountedButNotAProblem() {
+    void aNotificationHeldWhileTheRollupIsInFlightIsSentOnItsOwnOnceTheCeilingClears() {
         verdict(AlertStormControl.CeilingOutcome.SILENT);
         ActionDispatcher.dispatchLifecycle(notification, payload(), false);
-        assertEquals(List.of(), rows);
-        alerts.verify(() -> AlertEventRepository.setProblemPending(EVENT_ID, false));
+        assertEquals(List.of(), rows, "held: nothing sent, nothing recorded");
+        alerts.verify(() -> AlertEventRepository.setProblemPending(anyLong(), anyBoolean()), never());
 
+        sentOnceAfterTheCeilingClears();
+    }
+
+    /**
+     * The review's case: the notification that sets off a rollup whose
+     * transport fails was consumed by the failed rollup row on the next pass.
+     */
+    @Test
+    void theNotificationBehindAFailedRollupIsSentOnItsOwnOnceTheCeilingClears() {
+        rollup();
+        ActionDispatcher.dispatchLifecycle(notification, payload(), false);
+        assertEquals(2, rows.size(), "each action's failed rollup is recorded, so the window sends no other");
+        assertTrue(rows.stream().allMatch(row -> !row.isSuccess()
+                && row.getErrorMessage().startsWith(AlertStormControl.ROLLUP_MARKER)), rows.toString());
+        alerts.verify(() -> AlertEventRepository.setProblemPending(anyLong(), anyBoolean()), never());
+
+        verdict(AlertStormControl.CeilingOutcome.SILENT);
+        ActionDispatcher.dispatchLifecycle(notification, payload(), false);
+        assertEquals(2, rows.size(), "still held for the rest of the window");
+        sentOnceAfterTheCeilingClears();
+    }
+
+    /**
+     * The review's case: a notification retried in a later window sets off
+     * that window's rollup, which doesn't name it, and was consumed with it.
+     */
+    @Test
+    void aNotificationRetriedIntoALaterWindowsRollupIsStillSentOnItsOwn() {
+        storm.when(() -> AlertStormControl.ceilingVerdict(any(Action.class), any(Instant.class)))
+                .thenThrow(new IllegalStateException("deferred by an edit"));
+        ActionDispatcher.dispatchLifecycle(notification, payload(), false);
+        assertEquals(List.of(), rows);
+
+        rollup();
+        ActionDispatcher.dispatchLifecycle(notification, payload(), false);
+        assertTrue(rows.stream().allMatch(row -> row.getErrorMessage() != null
+                && row.getErrorMessage().startsWith(AlertStormControl.ROLLUP_MARKER)), "only the later window's rollup");
+        alerts.verify(() -> AlertEventRepository.setProblemPending(anyLong(), anyBoolean()), never());
+        sentOnceAfterTheCeilingClears();
+    }
+
+    /** A problem keeps 1.2.2's rule: the rollup it sets off accounts for its opened edge. */
+    @Test
+    void theRollupAProblemSetsOffAccountsForItsOpenedEdgeAsBefore() {
+        rollup();
         AlertEvent problem = new AlertEvent();
         problem.setId(82L);
         problem.setMonitorId(8);
@@ -155,7 +206,31 @@ class NotificationDispatchTest {
         problem.setOpenedTime(OPENED);
         alerts.when(() -> AlertEventRepository.getAlertEvent(82L)).thenReturn(problem);
         ActionDispatcher.dispatchLifecycle(problem, AlertPayload.of(problem, logMonitor(), "PROBLEM"), false);
-        alerts.verify(() -> AlertEventRepository.setProblemPending(82L, false), never());
+        alerts.verify(() -> AlertEventRepository.setProblemPending(82L, false));
+    }
+
+    /**
+     * The ceiling clears: each action gets the notification on its own, the
+     * opened edge completes, and a later pass sends nothing more.
+     */
+    private void sentOnceAfterTheCeilingClears() {
+        int before = rows.size();
+        verdict(AlertStormControl.CeilingOutcome.SEND);
+        ActionDispatcher.dispatchLifecycle(notification, payload(), false);
+        List<ActionDispatchLog> own = rows.subList(before, rows.size());
+        assertEquals(List.of(9, 10), own.stream().map(ActionDispatchLog::getActionId).toList(), rows.toString());
+        assertTrue(own.stream().noneMatch(row -> row.getErrorMessage() != null
+                && row.getErrorMessage().startsWith(AlertStormControl.ROLLUP_MARKER)), "sent on its own");
+        alerts.verify(() -> AlertEventRepository.setProblemPending(EVENT_ID, false));
+        ActionDispatcher.dispatchLifecycle(notification, payload(), false);
+        assertEquals(before + 2, rows.size(), "once");
+    }
+
+    private void rollup() {
+        storm.when(() -> AlertStormControl.ceilingVerdict(any(Action.class), any(Instant.class)))
+                .thenReturn(new AlertStormControl.CeilingVerdict(AlertStormControl.CeilingOutcome.ROLLUP, 3, 600,
+                        List.of("Log")));
+        storm.when(() -> AlertStormControl.rollupMessage(any())).thenReturn("Alert storm");
     }
 
     @Test
@@ -229,6 +304,7 @@ class NotificationDispatchTest {
         action.setName("action " + id);
         action.setEnabled(true);
         action.setOperationMode(mode);
+        action.setConditionJson("[{\"field\":\"MONITOR_TYPE\",\"operator\":\"=\",\"value\":\"LOG_EVENTS\"}]"); // a Log alert reaches only actions that name Log
         return action;
     }
 }

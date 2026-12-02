@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { load, nodes, deep, textOf, renderHtml } from './harness.mjs';
 
 const problems = await load('web/pages/problems.jsx', 'export { platform, buildColumns, ProblemDetailPane };'
-    + "\nexport { MatchesPanel, matchDetailsOf } from './matches-panel.jsx';");
+    + "\nexport { MatchesPanel, matchDetailsOf, matchedLinesHint } from './matches-panel.jsx';");
 const dashboard = await load('web/pages/dashboard.jsx', 'export { platform, ProblemInline };');
 
 const HOSTILE = '<img src=x onerror="alert(1)"><b>bold</b> & more';
@@ -48,6 +48,21 @@ test('the Matches panel shows condition, count, window, nodes, last breach and t
     assert.match(each, /Each occurrence/);
     assert.match(each, /node-a/);
     assert.doesNotMatch(each, /in the last/, 'an each-occurrence notification has no window');
+});
+
+test('after a late check, the Matches panel names the part judged and the lines since the previous check', () => {
+    const late = {
+        condition: 'AT_LEAST', count: 3, threshold: 3, windowSeconds: 300, perNode: { 'node-a': 3 },
+        windowStart: '2026-11-21T11:45:00Z', windowEnd: '2026-11-21T11:50:00Z', windows: 1190,
+        spanStart: '2026-11-21T11:40:00Z', judgedThrough: '2026-11-21T11:59:50Z', spanCount: 5,
+    };
+    const shown = textOf(problems.MatchesPanel({ details: late }));
+    assert.match(shown, /in the 300 seconds from .+ to /);
+    assert.doesNotMatch(shown, /in the last/, 'the part judged is not the last 300 seconds');
+    assert.match(shown, /Since the previous check/);
+    assert.match(shown, /every 300 seconds in it checked/);
+    assert.doesNotMatch(textOf(problems.MatchesPanel({ details })), /Since the previous check/,
+        'an on-time check has no such row');
 });
 
 test('the Matches panel never says the option is off when it cannot know', () => {
@@ -98,8 +113,25 @@ test('a Log problem shows "Log" in the Problems grid and detail and on the Dashb
     assert.ok(tree.includes('Matches'));
     assert.ok(nodes(named('DetailRow').find((n) => n.props.label === 'Channel').children).includes('Log'));
 
-    const inline = textOf(dashboard.ProblemInline({ problem: logEvent, channelNameOf: () => '?', onBack: () => {} }));
+    const queue = [{ data: [], error: null, loading: false }, { data: detail, error: null, loading: false }];
+    const original2 = dashboard.platform.React.useState;
+    dashboard.platform.React.useState = (init) => [init && typeof init === 'object' && 'loading' in init
+        ? queue.shift() : (typeof init === 'function' ? init() : init), () => {}];
+    let inline;
+    try {
+        inline = textOf(dashboard.ProblemInline({ problem: logEvent, channelNameOf: () => '?', onBack: () => {} }));
+    } finally {
+        dashboard.platform.React.useState = original2;
+    }
     assert.match(inline, /Channel Log/);
     assert.match(inline, /At least 2/, 'the Dashboard detail shows the Matches panel');
     assert.doesNotMatch(inline, /Server/);
+});
+
+test('the matched-lines hint says when the list holds only some of the window\'s lines', () => {
+    assert.equal(problems.matchedLinesHint(3, 3), 'The matching lines from this window, oldest first.');
+    const some = problems.matchedLinesHint(2, 23);
+    assert.match(some, /2 of its 23/);
+    assert.match(some, /newest 10 lines/);
+    assert.doesNotMatch(some, /^The newest/, 'it never claims they are the newest of the window');
 });

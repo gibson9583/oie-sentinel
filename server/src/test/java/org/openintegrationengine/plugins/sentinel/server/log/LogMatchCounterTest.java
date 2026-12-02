@@ -14,6 +14,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Test;
@@ -51,18 +52,85 @@ class LogMatchCounterTest {
         Monitor saved = monitor(1, "{}");
         saved.setUpdatedTime(Instant.parse("2026-11-25T12:00:00Z"));
         counter.refresh(List.of(saved));
-        counter.record(line(1L, Level.ERROR, "counted"));
+        counter.record(line(Instant.parse("2026-11-25T12:00:01Z").toEpochMilli(), Level.ERROR, "counted"));
         Monitor reread = monitor(1, "{}");
         reread.setUpdatedTime(saved.getUpdatedTime());
         counter.refresh(List.of(reread));
         assertEquals(1, counter.drain().get(1).count(), "the same saved definition keeps its tally");
 
-        counter.record(line(2L, Level.ERROR, "matched before the save"));
+        counter.record(line(Instant.parse("2026-11-25T12:01:00Z").toEpochMilli(), Level.ERROR,
+                "matched before the save"));
         Monitor resaved = monitor(1, "{}");
         resaved.setUpdatedTime(Instant.parse("2026-11-25T12:05:00Z"));
         counter.refresh(List.of(resaved));
-        counter.record(line(3L, Level.ERROR, "matched after the save"));
+        counter.record(line(Instant.parse("2026-11-25T12:06:00Z").toEpochMilli(), Level.ERROR,
+                "matched after the save"));
         assertEquals(1, counter.drain().get(1).count(), "a save with the same config starts afresh too");
+
+        counter.record(line(Instant.parse("2026-11-25T12:04:59Z").toEpochMilli(), Level.ERROR,
+                "logged before the save, checked after it"));
+        assertEquals(0, counter.drain().get(1).count(), "a line from before the save is the old definition's");
+    }
+
+    /**
+     * The save gap: lines the old definition checked right before the new one
+     * was loaded are dropped with its tally, so the new tally's first count
+     * can't say it saw everything.
+     */
+    @Test
+    void aNewOrReplacedDefinitionsFirstCountIsIncomplete() {
+        Monitor saved = monitor(1, "{}");
+        saved.setUpdatedTime(Instant.parse("2026-11-25T12:00:00Z"));
+        counter.refresh(List.of(saved));
+        assertFalse(counter.drain().get(1).complete(), "a new monitor's first count");
+        assertTrue(counter.drain().get(1).complete());
+
+        counter.record(line(Instant.parse("2026-11-25T12:06:00Z").toEpochMilli(), Level.ERROR,
+                "checked by the old definition after the save"));
+        Monitor resaved = monitor(1, "{}");
+        resaved.setUpdatedTime(Instant.parse("2026-11-25T12:05:00Z"));
+        counter.refresh(List.of(resaved));
+        LogMatchCounter.Drained first = counter.drain().get(1);
+        assertEquals(0, first.count(), "the old definition's line is dropped");
+        assertFalse(first.complete(), "so the replaced definition's first count is incomplete");
+        assertTrue(counter.drain().get(1).complete());
+    }
+
+    /**
+     * A flush covers and drains under the counter's lock. A match reads the
+     * coverage and adds itself under the same lock, so no cover and drain can
+     * fall between the two and leave the line in the next count at a time
+     * the last row already covered.
+     */
+    @Test
+    void aMatchIsAddedUnderTheLockThatCoverAndDrainTake() throws Exception {
+        counter.refresh(List.of(monitor(1, "{}")));
+        counter.drain();
+        Thread matcher = new Thread(() -> counter.record(line(5_000L, Level.ERROR, "logged before the cover")));
+        synchronized (counter) {
+            matcher.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (matcher.isAlive() && matcher.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                Thread.sleep(1);
+            }
+            assertEquals(Thread.State.BLOCKED, matcher.getState(), "the add waits while a flush holds the lock");
+            counter.cover(9_000L);
+        }
+        matcher.join(5_000);
+        assertEquals(Map.of(9L, 1L), counter.drain().get(1).seconds(),
+                "the line counts at the coverage set before it was added");
+    }
+
+    /** A line counted at a later time than its own keeps that time as its matched line too, so both agree. */
+    @Test
+    void aLineCountedAtACoveredTimeKeepsThatTimeInItsMatchedLine() {
+        counter.refresh(List.of(monitor(1, "{\"includeMatches\": true}")));
+        counter.drain();
+        counter.cover(9_500L);
+        counter.record(line(5_000L, Level.ERROR, "reached the queue after a row covered its time"));
+        LogMatchCounter.Drained drained = counter.drain().get(1);
+        assertEquals(Map.of(9L, 1L), drained.seconds());
+        assertEquals(9_500L, drained.samples().get(0).timeMillis());
     }
 
     @Test
@@ -140,6 +208,7 @@ class LogMatchCounterTest {
                 monitor(1, "{\"minLevel\": \"DEBUG\"}")));
         monitors.add(null);
         assertEquals(2, counter.refresh(monitors).size(), "monitors 1 and 6; the first entry for an id wins");
+        counter.drain(); // a new monitor's first count is incomplete; the next starts here
 
         counter.record(line(1L, Level.ERROR, "boom"));
         counter.record(line(2L, Level.WARN, "careful"));
@@ -243,6 +312,7 @@ class LogMatchCounterTest {
     @Test
     void aTimedOutPatternCheckMakesOnlyThatMonitorsDrainIncompleteAndARecreditKeepsIt() {
         counter.refresh(List.of(monitor(1, "{\"pattern\": \"((x+)+)+y\"}"), monitor(2, "{}")));
+        counter.drain(); // a new monitor's first count is incomplete; the next starts here
         counter.record(new LogQueue.Line(1L, Level.ERROR, "x", "x".repeat(40), null));
         Map<Integer, LogMatchCounter.Drained> drained = counter.drain();
         assertFalse(drained.get(1).complete());
@@ -254,5 +324,22 @@ class LogMatchCounterTest {
         assertFalse(next.get(1).complete(), "a recredited incomplete interval stays incomplete");
         assertTrue(next.get(2).complete());
         assertTrue(counter.drain().get(1).complete(), "the next interval starts complete");
+    }
+
+    /**
+     * The review's case: the 20 ms limit was shared by every monitor's
+     * pattern on a line, so one slow pattern used up another monitor's time
+     * and marked its row incomplete. Each pattern now has its own limit.
+     */
+    @Test
+    void eachMonitorsPatternHasItsOwnTimeLimitOnALine() {
+        counter.refresh(List.of(monitor(1, "{\"pattern\": \"(a+)+b\"}"), monitor(2, "{\"pattern\": \"!$\"}")));
+        counter.drain(); // a new monitor's first count is incomplete; the next starts here
+        // About 60 ms per 1,000 letters on a warm Java 17, so 3,000 never finish in 20.
+        counter.record(new LogQueue.Line(1L, Level.ERROR, "x", "a".repeat(3_000) + "!", null));
+        Map<Integer, LogMatchCounter.Drained> drained = counter.drain();
+        assertFalse(drained.get(1).complete(), "the slow pattern ran out of time");
+        assertTrue(drained.get(2).complete(), "the other pattern had its own 20 ms");
+        assertEquals(1, drained.get(2).count());
     }
 }

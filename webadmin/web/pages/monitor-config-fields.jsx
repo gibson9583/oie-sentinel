@@ -10,17 +10,17 @@ import {
     CONNECTION_STATES, ROLLUP_MODES, CHANNEL_RESTING_STATES, CHANNEL_TRANSITIONAL_STATES,
     CHANNEL_STATES, stateLabel,
 } from './monitor-config.js';
-import { LogMonitorFields } from './log-monitor-fields.jsx';
+import { LogMonitorFields, fieldId } from './log-monitor-fields.jsx';
 
 const React = platform.React;
 
 /* ---- small form pieces --------------------------------------------------- */
 
-function NumField({ label, value, onChange, hint, min, max, step }) {
+function NumField({ idp, label, value, onChange, hint, min, max, step }) {
     return (
         <div className="field">
-            <label>{label}</label>
-            <input type="number" value={value == null ? '' : value}
+            <label htmlFor={fieldId(idp, label)}>{label}</label>
+            <input id={fieldId(idp, label)} type="number" value={value == null ? '' : value}
                 min={min} max={max} step={step == null ? 1 : step}
                 onChange={(e) => onChange(e.target.value)} />
             {hint ? <div className="hint">{hint}</div> : null}
@@ -28,11 +28,11 @@ function NumField({ label, value, onChange, hint, min, max, step }) {
     );
 }
 
-function SelectField({ label, value, options, onChange, hint }) {
+function SelectField({ idp, label, value, options, onChange, hint }) {
     return (
         <div className="field">
-            <label>{label}</label>
-            <select value={value} onChange={(e) => onChange(e.target.value)}>
+            <label htmlFor={fieldId(idp, label)}>{label}</label>
+            <select id={fieldId(idp, label)} value={value} onChange={(e) => onChange(e.target.value)}>
                 {options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
             </select>
             {hint ? <div className="hint">{hint}</div> : null}
@@ -42,12 +42,12 @@ function SelectField({ label, value, options, onChange, hint }) {
 
 /* ---- per-type config fieldsets ------------------------------------------- */
 
-export function ConfigFields({ type, cfg, setCfg }) {
+export function ConfigFields({ type, cfg, setCfg, idp = 'sn-cfg' }) {
     switch (type) {
         case 'INACTIVITY':
             return (
                 <div className="form-grid">
-                    <NumField label="No data for (seconds)" value={cfg.noDataForSeconds} min={1}
+                    <NumField idp={idp} label="No data for (seconds)" value={cfg.noDataForSeconds} min={1}
                         onChange={(v) => setCfg({ noDataForSeconds: v })}
                         hint="Opens a problem when the channel receives nothing for this long." />
                 </div>
@@ -56,25 +56,25 @@ export function ConfigFields({ type, cfg, setCfg }) {
             const compareTo = String(cfg.compareTo || 'FIXED').toUpperCase();
             return (
                 <div className="form-grid">
-                    <NumField label="Window (seconds)" value={cfg.windowSeconds} min={1}
+                    <NumField idp={idp} label="Window (seconds)" value={cfg.windowSeconds} min={1}
                         onChange={(v) => setCfg({ windowSeconds: v })}
                         hint="Sliding window whose received count is compared to the floor." />
-                    <SelectField label="Compare to" value={compareTo}
+                    <SelectField idp={idp} label="Compare to" value={compareTo}
                         options={[
                             { value: 'FIXED', label: 'Fixed minimum count' },
                             { value: 'BASELINE_RELATIVE', label: 'Percent of learned baseline' },
                         ]}
                         onChange={(v) => setCfg({ compareTo: v })} />
                     {compareTo === 'FIXED' ? (
-                        <NumField label="Minimum count" value={cfg.minCount} min={0}
+                        <NumField idp={idp} label="Minimum count" value={cfg.minCount} min={0}
                             onChange={(v) => setCfg({ minCount: v })}
                             hint="Breach when fewer messages than this arrive in the window." />
                     ) : (
                         <>
-                            <NumField label="Baseline percent" value={cfg.baselinePercent} min={1}
+                            <NumField idp={idp} label="Baseline percent" value={cfg.baselinePercent} min={1}
                                 onChange={(v) => setCfg({ baselinePercent: v })}
                                 hint="Breach when volume drops below this percentage of the learned hourly baseline." />
-                            <NumField label="Baseline lookback (days)" value={cfg.baselineLookbackDays} min={1}
+                            <NumField idp={idp} label="Baseline lookback (days)" value={cfg.baselineLookbackDays} min={1}
                                 onChange={(v) => setCfg({ baselineLookbackDays: v })}
                                 hint="How much hourly rollup history feeds the baseline." />
                         </>
@@ -85,24 +85,24 @@ export function ConfigFields({ type, cfg, setCfg }) {
         case 'ANOMALY':
             return (
                 <div className="form-grid">
-                    <SelectField label="Metric" value={String(cfg.metric || 'received').toLowerCase()}
+                    <SelectField idp={idp} label="Metric" value={String(cfg.metric || 'received').toLowerCase()}
                         options={[
                             { value: 'received', label: 'Received' },
                             { value: 'sent', label: 'Sent' },
                             { value: 'error', label: 'Errors' },
                         ]}
                         onChange={(v) => setCfg({ metric: v })} />
-                    <NumField label="Z-score threshold" value={cfg.zScoreThreshold} min={0.1} step={0.1}
+                    <NumField idp={idp} label="Z-score threshold" value={cfg.zScoreThreshold} min={0.1} step={0.1}
                         onChange={(v) => setCfg({ zScoreThreshold: v })}
                         hint="Standard deviations from the hour-of-day baseline before a breach." />
-                    <SelectField label="Direction" value={String(cfg.direction || 'BOTH').toUpperCase()}
+                    <SelectField idp={idp} label="Direction" value={String(cfg.direction || 'BOTH').toUpperCase()}
                         options={[
                             { value: 'BOTH', label: 'Both directions' },
                             { value: 'LOW_ONLY', label: 'Low only (volume drops)' },
                             { value: 'HIGH_ONLY', label: 'High only (volume spikes)' },
                         ]}
                         onChange={(v) => setCfg({ direction: v })} />
-                    <NumField label="Baseline window (days)" value={cfg.baselineWindowDays} min={1}
+                    <NumField idp={idp} label="Baseline window (days)" value={cfg.baselineWindowDays} min={1}
                         onChange={(v) => setCfg({ baselineWindowDays: v })}
                         hint="How much hourly rollup history feeds the baseline." />
                     <div className="field span-2">
@@ -149,10 +149,10 @@ export function ConfigFields({ type, cfg, setCfg }) {
                             Breach while any connector sits in a selected state for the minimum duration.
                         </div>
                     </div>
-                    <NumField label="Minimum duration (seconds)" value={cfg.minDurationSeconds} min={0}
+                    <NumField idp={idp} label="Minimum duration (seconds)" value={cfg.minDurationSeconds} min={0}
                         onChange={(v) => setCfg({ minDurationSeconds: v })}
                         hint="The state must persist at least this long before it counts as a breach." />
-                    <SelectField label="Alerting" value={String(cfg.rollup || 'CONNECTOR').toUpperCase()}
+                    <SelectField idp={idp} label="Alerting" value={String(cfg.rollup || 'CONNECTOR').toUpperCase()}
                         options={ROLLUP_MODES} onChange={(v) => setCfg({ rollup: v })}
                         hint={'Per connector opens one problem per failing connector; once per '
                             + 'channel opens a single problem that clears only when every '
@@ -163,14 +163,14 @@ export function ConfigFields({ type, cfg, setCfg }) {
         case 'ERROR_RATE':
             return (
                 <div className="form-grid">
-                    <NumField label="Error rate threshold (%)" value={cfg.thresholdPercent}
+                    <NumField idp={idp} label="Error rate threshold (%)" value={cfg.thresholdPercent}
                         min={0} max={100} step={0.5}
                         onChange={(v) => setCfg({ thresholdPercent: v })}
                         hint="Breach when errored messages reach this share of received messages in the window." />
-                    <NumField label="Window (seconds)" value={cfg.windowSeconds} min={1}
+                    <NumField idp={idp} label="Window (seconds)" value={cfg.windowSeconds} min={1}
                         onChange={(v) => setCfg({ windowSeconds: v })}
                         hint="Sliding window the error and received counts are summed over." />
-                    <NumField label="Minimum messages" value={cfg.minMessages} min={0}
+                    <NumField idp={idp} label="Minimum messages" value={cfg.minMessages} min={0}
                         onChange={(v) => setCfg({ minMessages: v })}
                         hint="Windows with fewer received messages than this report insufficient data, never OK." />
                 </div>
@@ -178,10 +178,10 @@ export function ConfigFields({ type, cfg, setCfg }) {
         case 'QUEUE_DEPTH':
             return (
                 <div className="form-grid">
-                    <NumField label="Queue depth threshold" value={cfg.threshold} min={0}
+                    <NumField idp={idp} label="Queue depth threshold" value={cfg.threshold} min={0}
                         onChange={(v) => setCfg({ threshold: v })}
                         hint="Breach when the channel's queued-message count is at or above this." />
-                    <NumField label="Minimum duration (seconds)" value={cfg.minDurationSeconds} min={0}
+                    <NumField idp={idp} label="Minimum duration (seconds)" value={cfg.minDurationSeconds} min={0}
                         onChange={(v) => setCfg({ minDurationSeconds: v })}
                         hint="The depth must hold at least this long before it counts as a breach." />
                     <div className="field span-2">
@@ -230,7 +230,7 @@ export function ConfigFields({ type, cfg, setCfg }) {
                             catch a channel stuck mid-start.
                         </div>
                     </div>
-                    <NumField label="Minimum duration (seconds)" value={cfg.minDurationSeconds} min={0}
+                    <NumField idp={idp} label="Minimum duration (seconds)" value={cfg.minDurationSeconds} min={0}
                         onChange={(v) => setCfg({ minDurationSeconds: v })}
                         hint="The state must persist at least this long before it counts as a breach." />
                     <div className="field span-2">
@@ -245,7 +245,7 @@ export function ConfigFields({ type, cfg, setCfg }) {
             );
         }
         case 'LOG_EVENTS':
-            return <LogMonitorFields cfg={cfg} setCfg={setCfg} />;
+            return <LogMonitorFields cfg={cfg} setCfg={setCfg} idp={idp} />;
         default:
             return null;
     }

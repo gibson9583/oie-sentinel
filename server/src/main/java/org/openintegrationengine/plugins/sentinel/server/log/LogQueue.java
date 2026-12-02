@@ -6,8 +6,11 @@
 package org.openintegrationengine.plugins.sentinel.server.log;
 
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 
@@ -24,6 +27,11 @@ import org.apache.logging.log4j.message.Message;
  * <p>The capacity is a plain number checked against an atomic depth, so a
  * resize never touches what is already queued. Shrinking below the current
  * depth only drops new lines until the matcher catches up.</p>
+ *
+ * <p>The matcher takes one line at a time with {@link #take()} and reports it
+ * finished with {@link #done}, so {@link #oldestPendingMillis()} sees a line
+ * from when it is queued until it is counted, including while it is being
+ * checked.</p>
  */
 public final class LogQueue {
 
@@ -47,6 +55,10 @@ public final class LogQueue {
     private final AtomicInteger depth = new AtomicInteger();
     private final LongAdder dropped = new LongAdder();
     private final LongAdder internalErrors = new LongAdder();
+    /** The line the matcher took and has not finished, set before it leaves {@link #items}. */
+    private final AtomicReference<Line> inFlight = new AtomicReference<>();
+    /** The times of lines accepted and still being copied in, each its own one-element array. */
+    private final Set<long[]> accepting = ConcurrentHashMap.newKeySet();
     private volatile int capacity;
     private volatile Gate gate = Gate.CLOSED;
     private volatile Thread consumer;
@@ -82,12 +94,26 @@ public final class LogQueue {
             dropped.increment();
             return;
         }
+        // Visible to oldestPendingMillis from here, before the copy: formatting a
+        // long message can take a while, and no flush may cover past the line
+        // meanwhile. What stays invisible is the time between the engine
+        // stamping the line and this point: normally microseconds, since
+        // Sentinel's appender runs before the engine's, but a longer pause on
+        // the logging thread (a garbage collection, a stalled thread) can let
+        // a flush that runs meanwhile cover past the line, beyond the
+        // margin it allows. Such a line counts once, at the later second that
+        // flush covered (LogMatchCounter#matched), and a window that ended
+        // before it arrived was judged without it. No row can be marked for
+        // it, since nothing knows the line exists until it arrives.
+        long[] accepted = {event.getTimeMillis()};
+        accepting.add(accepted);
         boolean added = false;
         try {
             items.add(new Line(event.getTimeMillis(), level, logger, cut(formatted(event), MAX_TEXT_CHARS),
                     event.getThrown() != null ? cut(event.getThrown().toString(), MAX_TEXT_CHARS) : null));
             added = true;
         } finally {
+            accepting.remove(accepted);
             if (!added) {
                 depth.decrementAndGet();
             }
@@ -118,6 +144,46 @@ public final class LogQueue {
         return line;
     }
 
+    /**
+     * For the one matcher thread: the oldest queued line, marked in flight
+     * before it leaves the queue, until {@link #done}.
+     */
+    Line take() {
+        Line head = items.peek();
+        if (head == null) {
+            return null;
+        }
+        inFlight.set(head);
+        Line line = poll();
+        if (line != head) {
+            inFlight.set(line); // only a concurrent clear() takes from the queue too
+        }
+        return line;
+    }
+
+    /** The matcher has counted the line {@link #take()} gave it, or found it no match. */
+    void done(Line line) {
+        inFlight.compareAndSet(line, null);
+    }
+
+    /**
+     * @return the earliest time of a line queued or still being checked, or
+     *         {@link Long#MAX_VALUE} when there is none. The queue is read
+     *         before the line in flight, so a line the matcher takes meanwhile
+     *         is seen in one or the other, or has been counted.
+     */
+    long oldestPendingMillis() {
+        long oldest = Long.MAX_VALUE;
+        for (long[] accepted : accepting) {
+            oldest = Math.min(oldest, accepted[0]);
+        }
+        for (Line line : items) {
+            oldest = Math.min(oldest, line.timeMillis());
+        }
+        Line checking = inFlight.get();
+        return checking == null ? oldest : Math.min(oldest, checking.timeMillis());
+    }
+
     /** Lets in only lines that one of these matchers accepts by level and logger. */
     void setGate(List<LogMatcher> matchers) {
         gate = matchers.isEmpty() ? Gate.CLOSED : new Gate(matchers.toArray(new LogMatcher[0]));
@@ -145,6 +211,7 @@ public final class LogQueue {
         while (poll() != null) {
             // Polling keeps the depth in step with what is left.
         }
+        inFlight.set(null);
     }
 
     int capacity() {

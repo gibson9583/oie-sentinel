@@ -138,6 +138,27 @@ test('the hints say what the condition and result change for a Log monitor', () 
     assert.match(textOf(field(eachProblem, 'When')), /A problem opens when at least one matching line is within the window/);
 });
 
+test('every Log field control is named by its own label', () => {
+    for (const [condition, outcome, clearMode] of [['AT_LEAST', 'PROBLEM', 'TIMEOUT'], ['EACH', 'NOTIFICATION', 'CONDITION']]) {
+        const tree = deep(mod.LogMonitorFields({
+            cfg: { ...mod.seedConfigs(null).LOG_EVENTS, condition, outcome, clearMode }, setCfg: () => {},
+        }));
+        const controls = tree.filter((n) => n && (n.type === 'select' || (n.type === 'input' && n.props.type !== 'checkbox')));
+        const ids = controls.map((n) => n.props.id);
+        assert.ok(ids.every(Boolean), `every control has an id: ${ids}`);
+        assert.equal(new Set(ids).size, ids.length, 'and no two share one');
+        for (const control of controls) {
+            const label = tree.find((n) => n && n.type === 'label' && n.props.htmlFor === control.props.id);
+            assert.ok(label, `a label names ${control.props.id}`);
+            assert.ok(field(tree, flat(label.children).join('')), 'the label is the one in the control\'s own field');
+        }
+        if (condition === 'AT_LEAST') {
+            assert.equal(controls.filter((n) => n.type === 'select').length, 4, 'level, when, result and clears');
+            assert.equal(controls.filter((n) => n.props.type === 'number').length, 3, 'lines, window and clear after');
+        }
+    }
+});
+
 test('a Log config round-trips and writes only the fields that apply', () => {
     const seeded = mod.seedConfigs(null).LOG_EVENTS;
     assert.deepEqual(mod.buildConfig('LOG_EVENTS', seeded), { minLevel: 'ERROR', condition: 'AT_LEAST', threshold: 1,

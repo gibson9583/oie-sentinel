@@ -21,6 +21,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.openintegrationengine.plugins.sentinel.server.db.ActionRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.AlertLifecycleTransaction;
+import org.openintegrationengine.plugins.sentinel.server.db.MonitorRepository;
 import java.util.function.Consumer;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
 import org.openintegrationengine.plugins.sentinel.shared.model.Action;
@@ -136,6 +137,49 @@ class WebhookSecretLifecycleTest {
             assertTrue(freshServer.getEntries().get(0).getSecretsRequired().containsAll(
                     List.of("url", "bodyTemplate", "headers.Authorization")));
             assertNoPlainSecrets(Json.write(freshServer));
+        }
+    }
+
+    private static final String LOG_CONDITION = "[{\"field\":\"MONITOR_TYPE\",\"operator\":\"=\",\"value\":\"LOG_EVENTS\"}]";
+
+    /**
+     * An edit that lets the action receive Log alerts can't keep the stored
+     * URL, body template or headers: they were chosen for an action that got
+     * no Log alerts, so the editor enters them again.
+     */
+    @Test
+    void anEditThatAddsLogAlertsMustEnterTheStoredSecretsAgain() {
+        Action response = ActionService.create(action(URL, TEMPLATE), 42);
+        String stored = rows.get(1).getConfigJson();
+        response.setConditionJson(LOG_CONDITION);
+        try (MockedStatic<MonitorRepository> monitors = mockStatic(MonitorRepository.class)) {
+            monitors.when(() -> MonitorRepository.listMonitors(null, null, null, null)).thenReturn(List.of());
+            IllegalArgumentException refused = assertThrows(IllegalArgumentException.class,
+                    () -> ActionService.update(1, response, 42));
+            assertTrue(refused.getMessage().contains("receive Log alerts") && refused.getMessage().contains("url")
+                    && refused.getMessage().contains("X-Auth"), refused.getMessage());
+            assertEquals("[]", rows.get(1).getConditionJson());
+            assertEquals(stored, rows.get(1).getConfigJson());
+
+            response.setConfigJson(action(URL, TEMPLATE).getConfigJson()); // entered again
+            ActionService.update(1, response, 42);
+            assertEquals(LOG_CONDITION, rows.get(1).getConditionJson());
+        }
+    }
+
+    /** The same for an import that would replace an action: it is skipped, with the reason. */
+    @Test
+    void anImportThatAddsLogAlertsCannotKeepTheReplacedActionsSecrets() {
+        ActionService.create(action(URL, TEMPLATE), 42);
+        try (MockedStatic<MonitorService> monitors = mockStatic(MonitorService.class);
+                MockedStatic<MaintenanceWindowService> windows = mockStatic(MaintenanceWindowService.class)) {
+            ObjectNode document = ExportImportService.export();
+            ((ObjectNode) document.path("actions").get(0)).put("conditionJson", LOG_CONDITION);
+            ExportImportService.ImportResult result = ExportImportService.importDocument(document, 42);
+            assertEquals(1, result.getSkipped());
+            String reason = result.getEntries().get(0).getReason();
+            assertTrue(reason.contains("would now receive Log alerts") && reason.contains("url"), reason);
+            repository.verify(() -> ActionRepository.updateAction(any()), never());
         }
     }
 

@@ -8,6 +8,7 @@ package org.openintegrationengine.plugins.sentinel.server.evaluate;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -17,6 +18,7 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -33,7 +35,9 @@ import org.openintegrationengine.plugins.sentinel.server.db.MatchSample;
 import org.openintegrationengine.plugins.sentinel.server.db.MatchSampleRepository;
 import org.openintegrationengine.plugins.sentinel.server.log.LogMatchTestDatabase;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
+import org.openintegrationengine.plugins.sentinel.server.service.SettingsService;
 import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
+import org.openintegrationengine.plugins.sentinel.shared.model.TriggerState;
 
 /**
  * Log monitor evaluation against the real Derby schema and mapper. Windows are
@@ -67,7 +71,7 @@ class LogEventsEvaluatorTest {
         MatchSampleRepository.insertSamples(samples);
     }
 
-    /** A row whose lines were all logged in the second it was written. */
+    /** A row whose lines were all logged in the second before it was written. */
     private static MatchSample row(String node, Instant time, long count) {
         return new MatchSample(null, node, 0, null, time, count, null, true, seconds(time, count));
     }
@@ -97,8 +101,9 @@ class LogEventsEvaluatorTest {
         return new MatchSample(null, node, 0, null, time, lines.length, null, true, json.append('}').toString());
     }
 
+    /** Lines logged in the second before the row: a row is written after the lines it counts. */
     private static String seconds(Instant time, long count) {
-        return count > 0 ? "{\"" + time.getEpochSecond() + "\":" + count + "}" : null;
+        return count > 0 ? "{\"" + (time.getEpochSecond() - 1) + "\":" + count + "}" : null;
     }
 
     private static EvaluationOutcome.Result result(Monitor monitor) {
@@ -133,8 +138,13 @@ class LogEventsEvaluatorTest {
         JsonNode value = value(outcome);
         List<String> keys = new ArrayList<>();
         value.fieldNames().forEachRemaining(keys::add);
-        assertEquals(List.of("condition", "count", "threshold", "windowSeconds", "perNode", "lastBreach"), keys,
+        assertEquals(List.of("condition", "count", "threshold", "windowSeconds", "windowStart", "windowEnd",
+                "judgedThrough", "windows", "spanStart", "spanCount", "perNode", "lastBreach", "verdict"), keys,
                 "matches appear only when the monitor includes them");
+        assertEquals(1, value.get("windows").asLong(), "without a previous evaluation, the newest window alone");
+        assertEquals(NOW.minusSeconds(310).toString(), value.get("windowStart").asText(), "300 seconds before the end");
+        assertEquals(NOW.minusSeconds(10).toString(), value.get("windowEnd").asText(),
+                "the oldest of the nodes' newest rows");
         assertEquals("AT_LEAST", value.get("condition").asText());
         assertEquals(3, value.get("count").asLong());
         assertEquals(3, value.get("threshold").asInt());
@@ -216,7 +226,7 @@ class LogEventsEvaluatorTest {
         Monitor monitor = database.logMonitor("errors", "{}");
         EvaluationOutcome empty = LogEventsEvaluator.evaluate(monitor, NOW);
         assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA, empty.getResult());
-        assertEquals(0, value(empty).get("perNode").size());
+        assertTrue(LogEventsEvaluator.judgedNothing(empty), "no node has covered anything, so nothing is judged");
 
         rows(monitor, row("node-a", START.minusMillis(1), 7), row("node-a", NOW.plusMillis(1), 7));
         assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA, result(monitor));
@@ -246,6 +256,47 @@ class LogEventsEvaluatorTest {
         assertEquals(0, value(outcome).get("perNode").get("node-b").asLong(), "a node with rows and no matches is listed");
     }
 
+    /** The rows are read once, also when the window ends a while before now or reaches far back. */
+    @Test
+    void anEvaluationReadsTheCountRowsOnce() {
+        Monitor monitor = database.logMonitor("errors", "{\"threshold\": 1}");
+        rows(monitor, row("node-a", NOW.minusSeconds(3_000), 0), row("node-a", NOW.minusSeconds(30), 0));
+        TriggerState prior = new TriggerState();
+        prior.setMonitorId(monitor.getId());
+        prior.setLastValueJson("{\"windowEnd\":\"" + NOW.minusSeconds(2_000) + "\"}");
+        try (MockedStatic<MatchSampleRepository> repository = mockStatic(MatchSampleRepository.class, CALLS_REAL_METHODS)) {
+            LogEventsEvaluator.evaluate(monitor, NOW, SettingsService.get(), null);
+            LogEventsEvaluator.evaluate(monitor, NOW, SettingsService.get(), prior);
+            repository.verify(() -> MatchSampleRepository.listCountRows(anyInt(), any(), any()), times(2));
+        }
+    }
+
+    /**
+     * A trigger state from before windowEnd was kept: the window reaches back
+     * that evaluation's window and two allowances before it, and isn't taken
+     * as complete, so no second is left out and no missing line is assumed.
+     */
+    @Test
+    void aTriggerStateFromBeforeWindowEndWasKeptReachesBackAndIsNotComplete() throws Exception {
+        Monitor monitor = database.logMonitor("heartbeat", "{\"condition\": \"AT_MOST\", \"threshold\": 0}");
+        List<MatchSample> covering = new ArrayList<>();
+        for (int age = 600; age >= 0; age -= 30) {
+            covering.add(row("node-a", NOW.minusSeconds(age), 0));
+        }
+        rows(monitor, covering.toArray(new MatchSample[0]));
+        TriggerState prior = new TriggerState();
+        prior.setMonitorId(monitor.getId());
+        prior.setLastEvaluatedTime(NOW.minusSeconds(60));
+        prior.setLastValueJson("{\"windowSeconds\":300}");
+        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, NOW, SettingsService.get(), prior);
+        assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA, outcome.getResult(), outcome.getValueJson());
+        assertEquals(NOW.minusSeconds(60 + 300 + 120).toString(), value(outcome).get("spanStart").asText(),
+                "every window ending after this is judged");
+        assertEquals(EvaluationOutcome.Result.BREACH,
+                LogEventsEvaluator.evaluate(monitor, NOW, SettingsService.get(), null).getResult(),
+                "control: without that state the same rows are a complete, empty window");
+    }
+
     @Test
     void theWindowIsClampedToTheEvaluatorIntervalAndTheSampleRetentionAtRunTime() throws Exception {
         Monitor shortWindow = database.logMonitor("short", "{\"windowSeconds\": 30}");
@@ -257,23 +308,36 @@ class LogEventsEvaluatorTest {
 
         database.setting("retention.sample.days", 1);
         Monitor longWindow = database.logMonitor("long", "{\"windowSeconds\": 172800}");
-        rows(longWindow, row("node-a", NOW.minusSeconds(90_000), 5), row("node-a", NOW.minusSeconds(86_390), 0));
+        rows(longWindow, row("node-a", NOW.minusSeconds(90_000), 5), row("node-a", NOW.minusSeconds(86_390), 0),
+                row("node-a", NOW, 0));
         EvaluationOutcome narrowed = LogEventsEvaluator.evaluate(longWindow, NOW);
         assertEquals(0, value(narrowed).get("count").asLong(), "the row older than a day is outside the window");
         assertEquals(86_400, value(narrowed).get("windowSeconds").asInt());
     }
 
+    /**
+     * The review's case: a row whose lines' seconds weren't kept counted only
+     * in a window holding its whole interval, so with a window shorter than
+     * that interval its lines counted nowhere. They now count at the row's own
+     * second, late, and the windows that could hold them are incomplete.
+     */
     @Test
-    void aRowWithoutPerSecondCountsCountsOnlyWhenItsWholeIntervalIsInsideTheWindow() throws Exception {
+    void aRowWithoutPerSecondCountsCountsAtItsOwnSecondAndLeavesItsIntervalIncomplete() throws Exception {
         Monitor monitor = database.logMonitor("errors", "{\"threshold\": 5}");
-        // Rows as written before schema v15. The second row's interval starts before the window.
+        // Rows as written before schema v15, or after more seconds than a row keeps. The second row's interval
+        // starts before the window.
         rows(monitor, legacy("node-a", START.minusSeconds(20), 0), legacy("node-a", START.plusSeconds(10), 3),
                 legacy("node-a", START.plusSeconds(40), 2), legacy("node-a", NOW.minusSeconds(10), 0));
 
         EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, NOW);
-        assertEquals(2, value(outcome).get("count").asLong(), "the straddling row's 3 lines cannot be placed");
-        assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA, outcome.getResult(),
-                "a row left out makes the window incomplete");
+        assertEquals(5, value(outcome).get("count").asLong(), "both rows count, at their own seconds");
+        assertEquals(EvaluationOutcome.Result.BREACH, outcome.getResult(), "at least 5 fires, late if need be");
+
+        Monitor quiet = database.logMonitor("quiet", "{\"threshold\": 6}");
+        rows(quiet, legacy("node-a", START.minusSeconds(20), 0), legacy("node-a", START.plusSeconds(10), 3),
+                legacy("node-a", NOW.minusSeconds(10), 0));
+        assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA, LogEventsEvaluator.evaluate(quiet, NOW).getResult(),
+                "under 6, but a window that could hold its lines can't say so");
     }
 
     @Test
@@ -295,6 +359,170 @@ class LogEventsEvaluatorTest {
         value.get("matches").forEach(line -> times.add(line.get("time").asText()));
         assertEquals(List.of(START.toString(), NOW.minusSeconds(10).toString()), times,
                 "matched lines older than the window are left out too");
+    }
+
+    /** A previous evaluation whose window ended 1200 seconds before now, as after a late evaluation. */
+    private static TriggerState endedLongAgo(Monitor monitor) {
+        TriggerState prior = new TriggerState();
+        prior.setMonitorId(monitor.getId());
+        prior.setLastValueJson("{\"windowEnd\":\"" + NOW.minusSeconds(1_200) + "\"}");
+        return prior;
+    }
+
+    /** The review's case: a monitor with an unreadable config dropped the judged end it had. */
+    @Test
+    void anUnreadableConfigKeepsTheJudgedEnd() throws Exception {
+        Monitor monitor = database.logMonitor("broken", "{\"threshold\": -1}");
+        Instant through = NOW.minusSeconds(40);
+        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, NOW, SettingsService.get(),
+                judgedThrough(monitor, through));
+        assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA, outcome.getResult());
+        assertTrue(value(outcome).path("invalidConfig").asBoolean());
+        assertEquals(through.toString(), value(outcome).path("judgedThrough").asText());
+    }
+
+    /** A previous evaluation that judged every window ending up to {@code end}. */
+    private static TriggerState judgedThrough(Monitor monitor, Instant end) {
+        TriggerState prior = new TriggerState();
+        prior.setMonitorId(monitor.getId());
+        prior.setLastValueJson("{\"judgedThrough\":\"" + end + "\"}");
+        return prior;
+    }
+
+    /**
+     * Two lines 200 seconds apart, either side of where the previous
+     * evaluation judged through 400 seconds ago, are 2 within 300 seconds:
+     * the windows ending since then reach back over that end, so they are
+     * judged too.
+     */
+    @Test
+    void aWindowReachingBackOverThePreviousEndIsJudged() throws Exception {
+        database.collectorIntervalSeconds(30);
+        Monitor monitor = database.logMonitor("pair", "{\"threshold\": 2}");
+        Instant previous = NOW.minusSeconds(400);
+        rows(monitor, stretch(500, 300));
+        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, NOW, SettingsService.get(),
+                judgedThrough(monitor, previous));
+        assertEquals(EvaluationOutcome.Result.BREACH, outcome.getResult(), outcome.getValueJson());
+        assertEquals(2, value(outcome).get("count").asLong());
+    }
+
+    /** With no row past what was judged, nothing is judged again. */
+    @Test
+    void anEvaluationWithNothingNewlyCoveredJudgesNothing() throws Exception {
+        database.collectorIntervalSeconds(30);
+        Monitor monitor = database.logMonitor("errors", "{\"threshold\": 1}");
+        rows(monitor, stretch(100));
+        EvaluationOutcome first = LogEventsEvaluator.evaluate(monitor, NOW, SettingsService.get(), endedLongAgo(monitor));
+        assertEquals(EvaluationOutcome.Result.BREACH, first.getResult());
+        Instant through = Instant.parse(value(first).get("judgedThrough").asText());
+        EvaluationOutcome again = LogEventsEvaluator.evaluate(monitor, NOW.plusSeconds(15), SettingsService.get(),
+                judgedThrough(monitor, through));
+        assertTrue(LogEventsEvaluator.judgedNothing(again), again.getValueJson());
+        assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA, again.getResult(), "neither a breach nor an OK");
+    }
+
+    /**
+     * Two days of catch-up over a day-long window is 172,800 windows over
+     * three days of rows: one pass over the seconds and rows, not one per
+     * window.
+     */
+    @Test
+    void twoDaysOfCatchUpOverADayLongWindowIsOnePass() throws Exception {
+        database.collectorIntervalSeconds(30);
+        Monitor monitor = database.logMonitor("daily", "{\"windowSeconds\": 86400, \"threshold\": 5}");
+        rows(monitor, every("node-a", NOW.minusSeconds(3 * 86_400), NOW, 30));
+        // On this thread: the database stand-in is a mock that other threads don't see.
+        assertTimeout(Duration.ofSeconds(20), () -> {
+            EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, NOW, SettingsService.get(),
+                    judgedThrough(monitor, NOW.minusSeconds(2 * 86_400)));
+            assertEquals(2 * 86_400, value(outcome).path("windows").asLong(), outcome.getValueJson());
+            assertEquals(EvaluationOutcome.Result.OK, outcome.getResult(), outcome.getValueJson());
+        });
+    }
+
+    /**
+     * Covering rows every 30 seconds from 1600 to 10 seconds ago (the windows
+     * judged reach back a window before the previous end), plus a row holding
+     * a line at each given age.
+     */
+    private static MatchSample[] stretch(int... ages) {
+        List<MatchSample> rows = new ArrayList<>(List.of(every("node-a", NOW.minusSeconds(1_600), NOW, 30)));
+        for (int age : ages) {
+            Instant line = NOW.minusSeconds(age);
+            rows.add(row("node-a", line.plusSeconds(1), 1, matches("node-a", line)));
+        }
+        return rows.toArray(new MatchSample[0]);
+    }
+
+    /**
+     * After a late evaluation, every 300-second window ending in the 1190
+     * seconds since the last judged end is judged, those reaching back over
+     * it included. "At least 3 in 300 seconds" keeps its meaning: three lines
+     * 400 seconds apart are not 3 in 300 seconds.
+     */
+    @Test
+    void aLongStretchBreachesAtLeastOnlyWhereAWindowLongPartHoldsTheThreshold() throws Exception {
+        database.collectorIntervalSeconds(30);
+        Monitor spread = database.logMonitor("spread", "{\"threshold\": 3, \"includeMatches\": true}");
+        rows(spread, stretch(1_100, 700, 300));
+        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(spread, NOW, SettingsService.get(), endedLongAgo(spread));
+        JsonNode value = value(outcome);
+        assertEquals(EvaluationOutcome.Result.OK, outcome.getResult(), outcome.getValueJson());
+        assertEquals(1, value.get("count").asLong(), "the most in any 300 seconds");
+        assertEquals(3, value.get("spanCount").asLong(), "every line since the previous window");
+        assertEquals(300, value.get("windowSeconds").asInt());
+        assertEquals(NOW.minusSeconds(1_200).toString(), value.get("spanStart").asText());
+        assertEquals(1_190, value.get("windows").asLong(), "one window for each second ended since");
+        assertEquals(NOW.minusSeconds(310).toString(), value.get("windowStart").asText(),
+                "the latest window holding the most lines");
+
+        Monitor burst = database.logMonitor("burst", "{\"threshold\": 3, \"includeMatches\": true}");
+        rows(burst, stretch(1_100, 900, 850, 700, 300));
+        outcome = LogEventsEvaluator.evaluate(burst, NOW, SettingsService.get(), endedLongAgo(burst));
+        value = value(outcome);
+        assertEquals(EvaluationOutcome.Result.BREACH, outcome.getResult(), outcome.getValueJson());
+        assertEquals(3, value.get("count").asLong());
+        assertEquals(5, value.get("spanCount").asLong());
+        assertEquals(NOW.minusSeconds(900).toString(), value.get("windowStart").asText(),
+                "the latest 300 seconds holding 900, 850 and 700");
+        assertEquals(NOW.minusSeconds(600).toString(), value.get("windowEnd").asText());
+        List<String> times = new ArrayList<>();
+        value.get("matches").forEach(line -> times.add(line.get("time").asText()));
+        assertEquals(List.of(NOW.minusSeconds(900).toString(), NOW.minusSeconds(850).toString(),
+                NOW.minusSeconds(700).toString()), times, "the matched lines are the deciding window's");
+        // From the first window's start, 299 seconds before the previous end, to the newest second covered.
+        assertEquals("3 matching log lines in 300s, within the last 1489s (at least 3)", outcome.getMessage());
+
+        Monitor each = database.logMonitor("each", "{\"condition\": \"EACH\"}");
+        rows(each, stretch(1_150));
+        assertEquals(EvaluationOutcome.Result.BREACH,
+                LogEventsEvaluator.evaluate(each, NOW, SettingsService.get(), endedLongAgo(each)).getResult(),
+                "each occurrence, as a problem, is at least 1 anywhere in the stretch");
+    }
+
+    /**
+     * "At most 0 in 300 seconds" after a late evaluation: a quiet 300 seconds
+     * in any window judged makes the condition true, though the stretch as a
+     * whole has lines. When every 300 seconds has a line, it is false.
+     */
+    @Test
+    void aQuietWindowLongPartOfALongStretchMakesAtMostTrue() throws Exception {
+        database.collectorIntervalSeconds(30);
+        Monitor gap = database.logMonitor("gap", HEARTBEAT);
+        rows(gap, stretch(1_150, 800, 500, 250, 50));
+        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(gap, NOW, SettingsService.get(), endedLongAgo(gap));
+        JsonNode value = value(outcome);
+        assertEquals(EvaluationOutcome.Result.BREACH, outcome.getResult(), outcome.getValueJson());
+        assertEquals(0, value.get("count").asLong());
+        assertEquals(NOW.minusSeconds(1_100).toString(), value.get("windowStart").asText(),
+                "the latest quiet 300 seconds, between the lines at 1150 and 800");
+
+        Monitor steady = database.logMonitor("steady", HEARTBEAT);
+        rows(steady, stretch(1_550, 1_350, 1_150, 950, 750, 550, 350, 150));
+        outcome = LogEventsEvaluator.evaluate(steady, NOW, SettingsService.get(), endedLongAgo(steady));
+        assertEquals(EvaluationOutcome.Result.OK, outcome.getResult(), outcome.getValueJson());
+        assertEquals(1, value(outcome).get("count").asLong(), "the fewest in any 300 seconds");
     }
 
     private static final String HEARTBEAT = "{\"condition\": \"AT_MOST\", \"threshold\": 0}";
@@ -429,7 +657,8 @@ class LogEventsEvaluatorTest {
     void matchesAreTheNewestTenAcrossNodesOldestFirst() throws Exception {
         Monitor monitor = database.logMonitor("errors", "{\"threshold\": 100, \"includeMatches\": true}");
         Instant t = START.plusSeconds(30);
-        // node-b's flushes interleave with node-a's, and one of its lines is newer than all of node-a's last row.
+        // node-b's flushes interleave with node-a's, and one of its lines is newer than node-a's last row, so
+        // after the window's end: it waits for the next window.
         rows(monitor,
                 row("node-a", t, 3, matches("node-a", t.minusSeconds(20), t.minusSeconds(10), t.minusSeconds(1))),
                 row("node-a", t.plusSeconds(30), 4, matches("node-a", t.plusSeconds(2), t.plusSeconds(4),
@@ -441,19 +670,19 @@ class LogEventsEvaluatorTest {
                 row("node-b", t.plusSeconds(100), 2, matches("node-b", t.plusSeconds(70), t.plusSeconds(99))),
                 row("node-c", t.plusSeconds(100), 0));
 
-        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, NOW);
+        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, t.plusSeconds(100));
         assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA, outcome.getResult(),
-                "14 is under 100, and no node has a row at the window's start");
+                "12 is under 100, and no node has a row at the window's start");
         JsonNode value = value(outcome);
-        assertEquals(14, value.get("count").asLong());
+        assertEquals(12, value.get("count").asLong(), "node-b's last row counted after the window's end");
         List<String> times = new ArrayList<>();
         value.get("matches").forEach(line -> times.add(line.get("time").asText()));
         List<String> expected = new ArrayList<>();
-        for (int offset : new int[] {4, 6, 8, 20, 21, 22, 61, 62, 70, 99}) {
+        for (int offset : new int[] {2, 4, 6, 8, 20, 21, 22, 61, 62, 70}) {
             expected.add(t.plusSeconds(offset).toString());
         }
         assertEquals(expected, times);
-        assertEquals("node-b at " + t.plusSeconds(99), value.get("matches").get(9).get("message").asText());
+        assertEquals("node-b at " + t.plusSeconds(70), value.get("matches").get(9).get("message").asText());
     }
 
     @Test
@@ -480,7 +709,7 @@ class LogEventsEvaluatorTest {
     @Test
     void includedMatchesWithNoMatchesInTheWindowAreAnEmptyList() throws Exception {
         Monitor monitor = database.logMonitor("errors", "{\"includeMatches\": true}");
-        rows(monitor, row("node-a", START.plusSeconds(10), 0));
+        rows(monitor, row("node-a", START.plusSeconds(10), 0), row("node-a", NOW.minusSeconds(10), 0));
         JsonNode value = value(LogEventsEvaluator.evaluate(monitor, NOW));
         assertTrue(value.get("matches").isArray());
         assertEquals(0, value.get("matches").size());

@@ -1,5 +1,5 @@
-// OIE Sentinel: a notification row is reached with Tab, opens with Enter or
-// Space, and shows where the focus is.
+// OIE Sentinel: a notification row is a plain table row that opens on click;
+// a button in its first cell is the keyboard's way in, with a visible focus.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
@@ -19,22 +19,29 @@ const note = {
         matches: [{ time: '2026-11-21T10:00:00Z', node: 'node-a', level: 'ERROR', logger: 'db', message: LINE }] }),
 };
 
-test('a notification row is focusable and opens with Enter or Space', async () => {
+test('a notification row stays a table row, and a button in its first cell opens it', async () => {
     const opened = [];
     const table = nodes(mod.NotificationTable({ items: [note], monitorNames: { 7: 'Deploys' }, channelNames: {},
         onOpen: (n) => opened.push(n) }));
     const row = table.find((n) => n.type === 'tr' && n.props.onClick);
-    assert.equal(row.props.tabIndex, 0, 'reachable with Tab');
-    assert.equal(row.props.role, 'button', 'announced as something to press');
-    assert.match(row.props['aria-label'], /^Show details of the notification at .+ from Deploys$/);
-    assert.match(String(row.props.className), /\bsn-row-link\b/);
-    let prevented = 0;
-    for (const key of ['Enter', ' ', 'a', 'Tab']) {
-        row.props.onKeyDown({ key, preventDefault: () => { prevented += 1; } });
+    for (const prop of ['role', 'tabIndex', 'onKeyDown', 'aria-label']) {
+        assert.equal(row.props[prop], undefined, `the row has no ${prop}, so its cells stay in the table`);
     }
-    assert.deepEqual(opened, [note, note], 'Enter and Space open it, other keys do not');
-    assert.equal(prevented, 2, 'Space does not also scroll the page');
+    assert.match(String(row.props.className), /\bsn-row-link\b/);
+    row.props.onClick();
+    assert.deepEqual(opened, [note], 'a click on the row opens it');
+
+    const cells = nodes(row.children).filter((n) => n && n.type === 'td');
+    const buttons = nodes(cells[0].children).filter((n) => n && n.type === 'button');
+    assert.equal(buttons.length, 1, 'one button, in the first cell');
+    const button = buttons[0];
+    assert.equal(button.props.type, 'button', 'a real button: Tab reaches it, Enter and Space press it');
+    assert.match(button.props['aria-label'], /^Show details of the notification at .+ from Deploys$/);
+    let stopped = 0;
+    button.props.onClick({ stopPropagation: () => { stopped += 1; } });
+    assert.deepEqual(opened, [note, note]);
+    assert.equal(stopped, 1, 'the row does not open it a second time');
 
     const css = await readFile(path.join(dir, 'web/plugin.jsx'), 'utf8');
-    assert.match(css, /\.sn-row-link:focus-visible\s*\{[^}]*(outline|box-shadow)/, 'the focused row is visibly marked');
+    assert.match(css, /\.sn-cell-link:focus-visible\s*\{[^}]*outline/, 'the focused button is visibly marked');
 });

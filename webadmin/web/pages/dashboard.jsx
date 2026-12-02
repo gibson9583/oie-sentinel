@@ -23,7 +23,7 @@ import {
     StatTile, SeverityChip, Sparkline, useApi, useUsernames, toast,
     ChannelActivityPanel, ChannelPicker, TimeRangePicker, rangeWindow, useMonitoredChannels,
     fmtAgo, fmtTime, fmtNum, SEVERITY_ORDER, SEVERITY_META, MONITOR_TYPE_META,
-    isLogAlert, LOG_LABEL,
+    isLogAlert, LOG_LABEL, dispatchOutcome,
 } from '../ui.jsx';
 import { MatchesPanel, matchDetailsOf } from './matches-panel.jsx';
 import { LogCaptureStatus } from './log-capture-status.jsx';
@@ -131,11 +131,21 @@ function LastValue({ detailsJson }) {
 function ProblemInline({ problem, channelNameOf, onBack }) {
     const userNameOf = useUsernames();
     const detail = useApi(() => getProblem(problem.id), [problem.id]);
+    // Re-read on the page's own cadence, so a detail the server stopped disclosing drops its matched lines.
+    React.useEffect(() => {
+        const id = setInterval(() => { if (shouldPoll()) detail.refresh(); }, REFRESH_MS);
+        return () => clearInterval(id);
+    }, [detail.refresh]);
     const d = detail.data;
     const ev = (d && d.event) || problem;
     const dispatches = (d && d.dispatches) || [];
     const typeMeta = d && MONITOR_TYPE_META[d.monitorType];
-    const logDetails = matchDetailsOf(ev, d && d.monitorType);
+    /* Matched lines only from a successful read of the current detail, never
+       from the summary the Dashboard cached: the monitor may have stopped
+       keeping them since. Until then a Log alert shows no details at all. */
+    const current = d && d.event && !detail.error ? d.event : null;
+    const logDetails = current ? matchDetailsOf(current, d.monitorType) : null;
+    const awaitingLogDetail = !current && isLogAlert(ev);
     return (
         <div className="panel">
             <div className="panel-header">
@@ -158,7 +168,8 @@ function ProblemInline({ problem, channelNameOf, onBack }) {
                 {detail.error ? (
                     <div style={{ color: 'var(--err)', marginBottom: 8 }}>
                         Could not load detail: {detail.error}{' '}
-                        <button type="button" className="btn btn-sm" onClick={detail.reload}>Retry</button>
+                        <button type="button" className="btn btn-sm" aria-label="Retry loading the problem detail"
+                            onClick={detail.reload}>Retry</button>
                     </div>
                 ) : null}
                 <MetaRow label="Monitor">
@@ -179,6 +190,12 @@ function ProblemInline({ problem, channelNameOf, onBack }) {
                 ) : null}
                 {logDetails ? (
                     <div style={{ marginTop: 8 }}><MatchesPanel details={logDetails} /></div>
+                ) : awaitingLogDetail ? (
+                    detail.error ? (
+                        <div className="sn-hint" style={{ marginTop: 8 }}>
+                            Matched lines are not shown because the problem could not be refreshed.
+                        </div>
+                    ) : null
                 ) : <LastValue detailsJson={ev.detailsJson} />}
                 <div style={{ marginTop: 12 }}>
                     <div style={LABEL_STYLE}>Dispatched actions</div>
@@ -190,19 +207,22 @@ function ProblemInline({ problem, channelNameOf, onBack }) {
                                 <tr><th>Time</th><th>Action</th><th>Result</th><th>Error</th></tr>
                             </thead>
                             <tbody>
-                                {dispatches.map((log) => (
-                                    <tr key={log.id}>
-                                        <td title={fmtTime(log.dispatchTime)}>{fmtAgo(log.dispatchTime)}</td>
-                                        <td>#{log.actionId}</td>
-                                        <td>
-                                            <span className="status-cell">
-                                                <span className={`pip ${log.success ? 'ok' : 'err'}`} />
-                                                {log.success ? 'Sent' : 'Failed'}
-                                            </span>
-                                        </td>
-                                        <td>{log.errorMessage || ''}</td>
-                                    </tr>
-                                ))}
+                                {dispatches.map((log) => {
+                                    const out = dispatchOutcome(log);
+                                    return (
+                                        <tr key={log.id}>
+                                            <td title={fmtTime(log.dispatchTime)}>{fmtAgo(log.dispatchTime)}</td>
+                                            <td>#{log.actionId}</td>
+                                            <td>
+                                                <span className="status-cell">
+                                                    <span className={`pip${out.sent ? ' ok' : out.failed ? ' err' : ''}`} />
+                                                    {out.result}
+                                                </span>
+                                            </td>
+                                            <td>{out.detail}</td>
+                                        </tr>
+                                    );
+                                })}
                             </tbody>
                         </table>
                     )}
@@ -224,6 +244,9 @@ export function DashboardPage() {
     const [busy, setBusy] = React.useState(false);
     const [lastUpdated, setLastUpdated] = React.useState(null);
     const [selected, setSelected] = React.useState(null); // AlertEvent -> inline detail
+    // Set by any failed refresh, cleared by a good one. The rows read before the
+    // failure may be ones the user can no longer see, so they are not shown.
+    const [refreshError, setRefreshError] = React.useState(null);
 
     // One toast per failure streak, not one per 30s tick — and 'info', never
     // 'warn': the host routes warn/error toasts to a blocking modal, which a
@@ -288,6 +311,7 @@ export function DashboardPage() {
             const s = await getDashboardSummary();
             setSummary(s || null);
             setError(null);
+            setRefreshError(null);
             setLastUpdated(Date.now());
             failStreakRef.current = false;
             const tops = (s && s.topChannels) || [];
@@ -310,6 +334,7 @@ export function DashboardPage() {
                 setActError(null);
             }
         } catch (e) {
+            setRefreshError(errText(e));
             if (mode === 'background') {
                 if (!failStreakRef.current) toast(`Sentinel dashboard refresh failed: ${errText(e)}`, 'info');
                 failStreakRef.current = true;
@@ -341,7 +366,8 @@ export function DashboardPage() {
                 <div className="panel-body">
                     <span style={{ color: 'var(--err)' }}>Could not load the dashboard.</span>{' '}
                     <span className="text-text-dim">{error}</span>{' '}
-                    <button type="button" className="btn btn-sm" onClick={() => load('initial')}>Retry</button>
+                    <button type="button" className="btn btn-sm" aria-label="Retry loading the dashboard"
+                        onClick={() => load('initial')}>Retry</button>
                 </div>
             </div>
         );
@@ -389,7 +415,14 @@ export function DashboardPage() {
                     <div className="panel" style={{ flex: '2 1 460px', minWidth: 0 }}>
                         <div className="panel-header">Recent problems</div>
                         <div className="panel-body flush">
-                            {recent.length === 0 ? (
+                            {refreshError ? (
+                                <div style={{ padding: '8px 13px' }}>
+                                    <span style={{ color: 'var(--err)' }}>Could not refresh recent problems.</span>{' '}
+                                    <span className="text-text-dim">{refreshError}</span>{' '}
+                                    <button type="button" className="btn btn-sm" aria-label="Retry loading the dashboard"
+                                        onClick={() => load('initial')}>Retry</button>
+                                </div>
+                            ) : recent.length === 0 ? (
                                 <div className="sn-empty">No problems recorded yet.</div>
                             ) : (
                                 <table className="dt">

@@ -194,6 +194,28 @@ class MatchSampleMapperContractTest {
         }
     }
 
+    /**
+     * Rows with the same time come back in an order a database may change
+     * between two reads, so a page could repeat a row and skip another: four
+     * 25-row pages returned 99 of 100 notifications on PostgreSQL. The id
+     * breaks the tie in the paged list and in the recent list.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"derby", "mysql", "oracle", "postgres", "sqlserver"})
+    void theAlertListsBreakTimeTiesById(String vendor) throws Exception {
+        Configuration mapper = mapper(vendor);
+        Map<String, Object> params = listParameters();
+        params.put("kind", "NOTIFICATION");
+        params.put("sortColumn", "opened_time");
+        params.put("sortDir", "DESC");
+        assertTrue(normalized(mapper, "listAlertEvents", params).contains("ORDER BY opened_time DESC, id DESC"),
+                vendor + " " + normalized(mapper, "listAlertEvents", params));
+        params.put("sortDir", "ASC");
+        assertTrue(normalized(mapper, "listAlertEvents", params).contains("ORDER BY opened_time ASC, id ASC"), vendor);
+        assertTrue(normalized(mapper, "listRecentAlertEvents", params).contains("ORDER BY opened_time DESC, id DESC"),
+                vendor + " " + normalized(mapper, "listRecentAlertEvents", params));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"derby", "mysql", "oracle", "postgres", "sqlserver"})
     void monitorHistoryAlwaysFiltersByKind(String vendor) throws Exception {

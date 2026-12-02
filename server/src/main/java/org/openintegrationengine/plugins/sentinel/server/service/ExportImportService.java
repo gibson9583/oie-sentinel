@@ -27,6 +27,8 @@ import com.fasterxml.jackson.databind.node.NullNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.TextNode;
 
+import org.openintegrationengine.plugins.sentinel.server.alert.ActionConditions;
+import org.openintegrationengine.plugins.sentinel.server.alert.ServerAlertReach;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
 import org.openintegrationengine.plugins.sentinel.server.db.ActionRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.AlertLifecycleTransaction;
@@ -169,6 +171,16 @@ import org.openintegrationengine.plugins.sentinel.shared.model.SubjectType;
  * → 400, {@link NoSuchElementException} → 404 (mapped in the servlet). Only a
  * document that cannot be read at all — wrong shape, missing or unsupported
  * schema version — fails the request; everything else is reported per entry.</p>
+ *
+ * <p>For a caller with channel restrictions, every entry that is a Log
+ * monitor, has a Log monitor's name, names one (in a suppression or in any
+ * MONITOR condition row, whatever its operator), or would create or replace
+ * an action that can receive Log alerts is skipped with one reason,
+ * {@link #RESTRICTED_LOG_REASON}, and so is every entry that names a monitor
+ * this server doesn't have, so the answer never tells such a caller whether a
+ * Log monitor of some name exists. Monitors defined in the same document
+ * count as existing for its actions. An entry already matching this server
+ * is reported as unchanged, and other entries import as usual.</p>
  */
 public final class ExportImportService {
 
@@ -235,8 +247,10 @@ public final class ExportImportService {
     private static final String KEY_UNRESOLVED_MONITOR_IDS = "unresolvedMonitorIds";
     private static final String REASON_UNCHANGED = "Already matches this server";
 
-    /** The one {@code ActionConditionMatcher} field whose values are Sentinel ids. */
-    private static final String CONDITION_FIELD_MONITOR = "MONITOR";
+    /** The one reason a caller with channel restrictions is given for every entry the class comment lists. */
+    public static final String RESTRICTED_LOG_REASON = "Only users without channel restrictions can import an "
+            + "entry that is, names or replaces a Log monitor or an action that can receive Log alerts, or that "
+            + "names a monitor this server doesn't have; this entry was left untouched";
 
     /**
      * Columns stripped from every exported entity: database serials, audit
@@ -428,12 +442,20 @@ public final class ExportImportService {
      *                                  non-array where an entity list belongs
      */
     public static ImportResult importDocument(JsonNode document, int userId) {
+        return importDocument(document, userId, false);
+    }
+
+    /**
+     * @param restricted whether the caller has channel restrictions; see the
+     *                   class comment for what such a caller may not import
+     */
+    public static ImportResult importDocument(JsonNode document, int userId, boolean restricted) {
         validateDocument(document);
         int schemaVersion = requireSchemaVersion(document);
 
         List<ImportEntry> entries = new ArrayList<>();
-        MonitorIndex monitors = importMonitors(entityArray(document, KEY_MONITORS), userId, entries);
-        importActions(entityArray(document, KEY_ACTIONS), monitors, userId, entries);
+        MonitorIndex monitors = importMonitors(entityArray(document, KEY_MONITORS), userId, entries, restricted);
+        importActions(entityArray(document, KEY_ACTIONS), monitors, userId, entries, restricted);
         importWindows(entityArray(document, KEY_WINDOWS), userId, entries);
 
         ImportResult result = new ImportResult();
@@ -515,7 +537,8 @@ public final class ExportImportService {
      * {@code MonitorService} rejects cycles on save — terminate as a reported
      * skip instead of spinning.</p>
      */
-    private static MonitorIndex importMonitors(ArrayNode nodes, int userId, List<ImportEntry> entries) {
+    private static MonitorIndex importMonitors(ArrayNode nodes, int userId, List<ImportEntry> entries,
+            boolean restricted) {
         MonitorIndex index = MonitorIndex.of(MonitorService.list());
         if (nodes == null) {
             return index;
@@ -558,7 +581,10 @@ public final class ExportImportService {
             String name = textOrNull(node, "name");
             String problem = monitorReferenceProblem(node);
             if (problem == null) problem = index.unavailableReason(name);
-            if (problem == null) {
+            if (problem == null && restricted && touchesLog(node, name, index, documentNames)) {
+                if (!isBlank(name)) index.rejectName(name, "was rejected during this import");
+                entries.add(new ImportEntry(TYPE_MONITOR, name).skipped(RESTRICTED_LOG_REASON));
+            } else if (problem == null) {
                 pending.add(node);
             } else {
                 index.rejectName(name, problem);
@@ -599,6 +625,38 @@ public final class ExportImportService {
             pending = deferred;
         }
         return index;
+    }
+
+    /**
+     * Whether a monitor entry is one a caller with channel restrictions may not
+     * import: a Log monitor, one with a Log monitor's name, or one suppressed
+     * by a Log monitor or by a monitor neither this server nor this document
+     * has. An entry that can't be read isn't; the import reports it.
+     */
+    private static boolean touchesLog(JsonNode node, String name, MonitorIndex index, Set<String> documentNames) {
+        Monitor incoming;
+        try {
+            incoming = readMonitor(node);
+        } catch (Exception unreadable) {
+            return false;
+        }
+        if (incoming == null || !isChannelMonitor(incoming) || isLogMonitor(index.storedByName(name))) {
+            return true;
+        }
+        String parentName = textOrNull(node, KEY_SUPPRESSED_BY_NAME);
+        if (isBlank(parentName)) {
+            return false;
+        }
+        Monitor parent = index.storedByName(parentName);
+        return parent == null ? !documentNames.contains(nameKey(parentName)) : isLogMonitor(parent);
+    }
+
+    private static boolean isChannelMonitor(Monitor monitor) {
+        return monitor.getMonitorType() != null && monitor.getMonitorType().subjectType() == SubjectType.CHANNEL;
+    }
+
+    private static boolean isLogMonitor(Monitor monitor) {
+        return monitor != null && !isChannelMonitor(monitor);
     }
 
     /** Follow existing links by id, as with destination-only action escalation chains. */
@@ -704,9 +762,9 @@ public final class ExportImportService {
     }
 
     /**
-     * Reads one monitor entry the way the import saves it. The servlet's Log
-     * monitor check reads entries with this too, so the check and the import
-     * cannot disagree about an entry's type.
+     * Reads one monitor entry the way the import saves it. The check of what a
+     * caller with channel restrictions may import reads entries with this too,
+     * so the check and the import cannot disagree about an entry's type.
      *
      * @return the monitor as the import would save it
      * @throws JsonProcessingException  when the entry is not a monitor definition
@@ -714,40 +772,6 @@ public final class ExportImportService {
      */
     public static Monitor readMonitor(JsonNode node) throws JsonProcessingException {
         return Json.mapper().treeToValue(node, Monitor.class);
-    }
-
-    /**
-     * An import action entry as the import would write it, and the stored
-     * action it would replace by name, or {@code null}.
-     */
-    public record ImportedAction(Action incoming, Action replaced) {
-    }
-
-    /**
-     * Reads action entries the way the import binds them, for the servlet's
-     * check of actions that can receive Log alerts, against one read of this
-     * server's monitors and actions: MONITOR condition values become the id
-     * of the monitor of that name (a name with no monitor stays as written),
-     * and the incoming action takes the id of the one it would replace.
-     */
-    public static final class ImportedActionReader {
-        private final MonitorIndex monitors = MonitorIndex.of(MonitorService.list());
-        private final ActionIndex actions = ActionIndex.of(ActionService.list());
-
-        /**
-         * @throws JsonProcessingException  when the entry is not an action definition
-         * @throws IllegalArgumentException when Jackson rejects the entry outright
-         */
-        public ImportedAction read(JsonNode node) throws JsonProcessingException {
-            Action incoming = Json.mapper().treeToValue(node, Action.class);
-            incoming.setConditionJson(mapMonitorConditionValues(incoming.getConditionJson(), value -> {
-                Integer id = monitors.idOf(value);
-                return id != null ? String.valueOf(id) : null;
-            }));
-            Action existing = actions.byName(textOrNull(node, "name"));
-            incoming.setId(existing != null ? existing.getId() : null);
-            return new ImportedAction(incoming, existing);
-        }
     }
 
     private static String monitorReferenceProblem(JsonNode node) {
@@ -771,7 +795,7 @@ public final class ExportImportService {
      * Cycles and self references are reported without partially writing them.
      */
     private static void importActions(ArrayNode nodes, MonitorIndex monitors, int userId,
-            List<ImportEntry> entries) {
+            List<ImportEntry> entries, boolean restricted) {
         if (nodes == null) {
             return;
         }
@@ -794,6 +818,10 @@ public final class ExportImportService {
             if (problem == null && actions.isAmbiguous(targetName)) {
                 problem = ambiguousActionName("Escalation target", targetName);
             }
+            if (restricted && node != null && node.has(KEY_UNRESOLVED_MONITOR_IDS)) {
+                // A restricted export marks a Log monitor's id this way.
+                problem = RESTRICTED_LOG_REASON;
+            }
             if (problem != null) {
                 entries.add(new ImportEntry(TYPE_ACTION, name).skipped(problem));
             } else {
@@ -808,7 +836,7 @@ public final class ExportImportService {
                     deferred.add(node);
                     continue;
                 }
-                ImportEntry entry = applyAction(node, actions, monitors, userId);
+                ImportEntry entry = applyAction(node, actions, monitors, userId, restricted);
                 entries.add(entry);
                 if (!OUTCOME_SKIPPED.equals(entry.getOutcome()) || REASON_UNCHANGED.equals(entry.getReason())) {
                     resolvedNames.add(nameKey(entry.getName()));
@@ -891,7 +919,7 @@ public final class ExportImportService {
      * compare with the existing action's redacted config.</p>
      */
     private static ImportEntry applyAction(JsonNode node, ActionIndex actions, MonitorIndex monitors,
-            int userId) {
+            int userId, boolean restricted) {
         String name = textOrNull(node, "name");
         ImportEntry entry = new ImportEntry(TYPE_ACTION, name);
         if (isBlank(name)) {
@@ -917,6 +945,9 @@ public final class ExportImportService {
             return entry.skipped("Escalation target chain is circular; this action was left untouched");
         }
         incoming.setEscalateToActionId(target == null ? null : target.getId());
+        if (restricted && namesLogOrMissingMonitor(incoming.getConditionJson(), monitors)) {
+            return entry.skipped(RESTRICTED_LOG_REASON);
+        }
         List<String> ambiguousMonitors = new ArrayList<>();
         List<String> unresolved = new ArrayList<>();
         Map<Integer, Monitor> monitorReferences = new TreeMap<>();
@@ -969,6 +1000,25 @@ public final class ExportImportService {
                     + String.join(", ", unresolved)
                     + "; the condition was not widened, so this action was left untouched");
         }
+        Action resolved = new Action();
+        resolved.setConditionJson(resolvedCondition);
+        if (restricted && !unchanged) {
+            // This document's monitors are in by now.
+            ServerAlertReach reach = ServerAlertReach.of(MonitorService.list());
+            if (reach.namesLog(resolved) || (existing != null && reach.namesLog(existing))) {
+                return entry.skipped(RESTRICTED_LOG_REASON);
+            }
+        }
+        if (!unchanged && existing != null && !secrets.kept.isEmpty() && ServerAlertReach.mayNameLog(resolved)) {
+            // This document's monitors are in by now.
+            ServerAlertReach reach = ServerAlertReach.of(MonitorService.list());
+            if (reach.namesLog(resolved) && !reach.namesLog(existing)) {
+                // Those values were chosen for an action that never got Log alerts.
+                return entry.skipped("This action would now receive Log alerts, so it can't keep the stored "
+                        + String.join(", ", secrets.kept) + " of the action it replaces; supply them in the import "
+                        + "document. This action was left untouched");
+            }
+        }
         if (!unchanged && !secrets.required.isEmpty()) {
             // Dropping an unavailable body template can replace a carefully
             // limited payload with the full alert; dropping an auth header can
@@ -1004,6 +1054,20 @@ public final class ExportImportService {
         } catch (IllegalArgumentException | NoSuchElementException e) {
             return entry.skipped(rootMessage(e));
         }
+    }
+
+    /**
+     * Whether any MONITOR condition row, whatever its operator, names a Log
+     * monitor or a name no monitor here has (this document's included).
+     */
+    private static boolean namesLogOrMissingMonitor(String conditionJson, MonitorIndex monitors) {
+        boolean[] found = {false};
+        mapMonitorConditionValues(conditionJson, value -> {
+            Monitor named = monitors.storedByName(value);
+            found[0] |= named == null || isLogMonitor(named);
+            return null;
+        });
+        return found[0];
     }
 
     private static void collectMonitorChain(Monitor monitor, MonitorIndex index, Map<Integer, Monitor> references) {
@@ -1320,8 +1384,9 @@ public final class ExportImportService {
         }
         boolean rewritten = false;
         for (JsonNode row : condition) {
-            JsonNode field = row.isObject() ? row.get("field") : null;
-            if (field == null || !CONDITION_FIELD_MONITOR.equalsIgnoreCase(field.asText("").trim())) {
+            // The dispatcher's reading of the field (ActionConditions), so a field it
+            // wouldn't call MONITOR isn't translated here either.
+            if (ActionConditions.row(row).field() != ActionConditions.Field.MONITOR) {
                 continue;
             }
             JsonNode value = row.get("value");
@@ -1518,6 +1583,11 @@ public final class ExportImportService {
 
         Monitor byName(String name) {
             return name == null || unavailableReason(name) != null ? null : byName.get(nameKey(name));
+        }
+
+        /** The stored or imported monitor with this name, whether or not this import rejected the name. */
+        Monitor storedByName(String name) {
+            return name == null ? null : byName.get(nameKey(name));
         }
 
         Monitor byId(Integer id) {

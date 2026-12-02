@@ -6,215 +6,460 @@
 package org.openintegrationengine.plugins.sentinel.server.evaluate;
 
 import java.time.Instant;
-import java.util.Collections;
+import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.PrimitiveIterator;
 import java.util.TreeMap;
 
+import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.openintegrationengine.plugins.sentinel.server.db.MatchSample;
-import org.openintegrationengine.plugins.sentinel.server.util.Json;
+import org.openintegrationengine.plugins.sentinel.server.log.LogMatchFlushJob;
+import org.openintegrationengine.plugins.sentinel.server.log.LogPipeline;
 
 /**
- * What a Log monitor's count rows say about one window: how many matched
- * lines fall inside it, per node, and whether that count is complete.
+ * What a Log monitor's count rows say about its windows. A window is named
+ * by the second it ends: the window ending at {@code E} is the seconds from
+ * {@code E - W} up to but not including {@code E}. This counts and judges
+ * every window ending in a range in one pass, from per-second sums, so the
+ * cost is the seconds and rows read, however many windows.
  *
- * <p>The window ends where the rows end: at the oldest of the reporting
- * nodes' newest rows (see {@link #end}), at most about one collector interval
- * before now. A line is written in a row up to a collector interval after it
- * is logged, so a window that ended at now would miss the lines logged just
- * before each evaluation; ending at the rows, every line falls in some window.</p>
+ * <p>A row counts what its node matched since that node's previous row. Its
+ * time is where the node's counting had reached: every line logged before it
+ * is in that row or an earlier one. Rows carry their count per second of the
+ * lines' own time, so a line counts in exactly the windows holding its
+ * second, however late its row was written. A row without per-second counts
+ * (one whose lines fall in more than {@code LogMatchCounter.MAX_SECONDS}
+ * seconds after long failed writes) counts its lines at its own second, and
+ * every window that could hold one of them is incomplete: from its node's
+ * previous row to the latest of the moment its flush had drained, which it
+ * keeps as {@code until} (every line it holds had been matched by then), the
+ * second after its own time, and, when a backlog held its time back, when it
+ * was written.</p>
  *
- * <p>A row counts what its node matched since that node's previous row, and
- * every line in it is older than the row. Rows written since schema v15 carry
- * their count per second of the lines' own time, so only lines whose second
- * is from the window's first second to its last are counted, however late
- * the row was written. A row without per-second counts (written before v15,
- * or one whose lines fall in more than {@code LogMatchCounter.MAX_SECONDS}
- * seconds after long failed writes) is counted only when its whole interval,
- * from the node's previous row to the row, is inside the window; one wholly
- * after the window counts nothing, and any other is left out and makes the
- * window incomplete. A row without matches needs neither.</p>
- *
- * <p>A low count is evidence only when every node that was counting watched
- * the whole window. The nodes expected are those with a row in the window or
- * in the {@link LogEventsEvaluator#COVERAGE_INTERVALS} collector intervals
- * before it. Each must have a row at or before the window's start, within
- * that allowance before it; no two consecutive rows in the window further
- * apart than the allowance; and a newest row within the allowance of now.
- * The window is then <b>covered</b>, and it is <b>complete</b> when it is
- * covered, every row in it is complete, and every row's lines could be placed.
- * A node that stops writing therefore leaves windows incomplete until it has
- * been gone for a whole window, and a new monitor needs a full window of rows
- * before a zero count means anything.</p>
+ * <p>A window is <b>complete</b>, so a low count is evidence, when every node
+ * with rows read watched all of it: no stretch of the window lies before the
+ * node's first row read, or between two of its rows written more than the
+ * coverage allowance apart, and the node's newest row was written within the
+ * allowance of now;
+ * and no row whose count may be missing lines (an incomplete row) could have
+ * lost a line inside it. Such a row could have lost lines from its node's
+ * previous row up to the moment its flush took its completeness, which it
+ * keeps as {@code until} among its per-second counts: a line dropped or
+ * missed then can be newer than the row's time, which is only where counting
+ * had reached.</p>
  */
 final class LogWindowCount {
 
-    private final long count;
-    private final Map<String, Long> perNode;
-    private final boolean complete;
+    /**
+     * Reads count rows' JSON without Jackson's shared table of field names.
+     * Every per-second key is a new name, and with that table each row's
+     * parse copied it: about 2,400 bytes a key, against about 130 without it
+     * (measured on rows of 30 keys, Jackson 2.14.3). The names themselves
+     * are read the same either way.
+     */
+    private static final ObjectMapper COUNT_ROWS = new ObjectMapper(
+            JsonFactory.builder().disable(JsonFactory.Feature.CANONICALIZE_FIELD_NAMES).build());
 
-    private LogWindowCount(long count, Map<String, Long> perNode, boolean complete) {
-        this.count = count;
-        this.perNode = Collections.unmodifiableMap(perNode);
-        this.complete = complete;
+    private LogWindowCount() {
     }
 
     /**
-     * Where a window ends: the oldest newest-row time among the nodes still
-     * reporting (newest row within the coverage allowance of now), or now when
-     * none is. A node that has stopped doesn't hold the window back; the
-     * coverage check makes the window incomplete instead.
+     * The newest second every counting node has covered: the oldest of the
+     * reporting nodes' newest rows. A node is reporting while its newest row
+     * was written within the coverage allowance of now; with a matcher
+     * backlog its rows are written on time though their time, where counting
+     * has reached, lags, and the end waits for it. A node that has stopped
+     * writing doesn't hold the end back; it makes the windows incomplete
+     * instead.
      *
      * @param rows a monitor's count rows up to now, ordered by node and then time
+     * @return {@code null} when no node is reporting, so nothing new is covered
      */
     static Instant end(List<MatchSample> rows, Instant now, int collectorSeconds) {
-        Instant reporting = now.minusSeconds(LogEventsEvaluator.COVERAGE_INTERVALS * (long) collectorSeconds);
+        long reporting = now.minusSeconds(LogEventsEvaluator.COVERAGE_INTERVALS * (long) collectorSeconds).toEpochMilli();
         Instant end = null;
         for (int i = 0; i < rows.size(); i++) {
             MatchSample row = rows.get(i);
             boolean newestOfNode = i + 1 == rows.size() || !rows.get(i + 1).nodeId().equals(row.nodeId());
-            if (newestOfNode && !row.sampleTime().isBefore(reporting)
-                    && (end == null || row.sampleTime().isBefore(end))) {
+            if (newestOfNode && writtenAt(row) >= reporting && (end == null || row.sampleTime().isBefore(end))) {
                 end = row.sampleTime();
             }
         }
-        return end != null && end.isBefore(now) ? end : now;
+        return end != null && end.isAfter(now) ? now : end;
     }
 
     /**
-     * @param rows             a monitor's count rows up to now, ordered by node
-     *                         and then time, read from the coverage allowance
-     *                         before the window's start (or the monitor's last
-     *                         save)
-     * @param start            the window's first second
-     * @param counted          the first second whose lines count: the
-     *                         window's start, or the second of the monitor's
-     *                         last save when that is later
-     * @param end              the window's end, from {@link #end}
-     * @param now              the evaluation time
-     * @param collectorSeconds the collector interval now
+     * Counts and judges every window ending from {@code firstEnd} through
+     * {@code lastEnd} (epoch seconds), each {@code length} seconds long.
+     *
+     * @param rows      the monitor's count rows, ordered by node and then time,
+     *                  read from the allowance before the first window's start
+     *                  (or the save)
+     * @param first     the save's second; seconds before it count nothing
+     * @param allowance the coverage allowance in seconds, two collector intervals
      */
-    static LogWindowCount of(List<MatchSample> rows, Instant start, Instant counted, Instant end, Instant now,
-            int collectorSeconds) {
-        long allowance = LogEventsEvaluator.COVERAGE_INTERVALS * (long) collectorSeconds;
-        Map<String, Long> perNode = new TreeMap<>();
-        long count = 0L;
-        boolean rowsComplete = true;
-        boolean covered = !rows.isEmpty();
-        MatchSample previous = null;
-        Coverage coverage = null;
-        for (MatchSample row : rows) {
-            MatchSample before = previous != null && previous.nodeId().equals(row.nodeId()) ? previous : null;
-            previous = row;
-            if (before == null) {
-                covered &= coverage == null || coverage.covers(now, allowance);
-                coverage = new Coverage();
-            }
-            coverage.add(row.sampleTime(), start, allowance);
-            if (row.sampleTime().isBefore(start)) {
-                continue; // every line in it is older than the window
-            }
-            rowsComplete &= row.complete();
-            Long inside = linesInside(row, before, counted, end);
-            if (inside == null) {
-                rowsComplete = false;
-                inside = 0L;
-            }
-            perNode.merge(row.nodeId(), inside, Long::sum);
-            count += inside;
-        }
-        covered &= coverage == null || coverage.covers(now, allowance);
-        return new LogWindowCount(count, perNode, covered && rowsComplete);
-    }
-
-    /** One node's rows, oldest first: did they watch the window from its start up to now? */
-    private static final class Coverage {
-        private boolean anchored;
-        private boolean gapless = true;
-        private Instant newest;
-
-        void add(Instant time, Instant start, long allowance) {
-            if (!time.isAfter(start) && !time.isBefore(start.minusSeconds(allowance))) {
-                anchored = true;
-            }
-            if (newest != null && time.isAfter(start) && time.isAfter(newest.plusSeconds(allowance))) {
-                gapless = false;
-            }
-            newest = time;
-        }
-
-        boolean covers(Instant now, long allowance) {
-            return anchored && gapless && !newest.isBefore(now.minusSeconds(allowance));
-        }
-    }
-
-    /** @return matched lines in the window, summed over every node */
-    long count() {
-        return count;
-    }
-
-    /** @return lines in the window by node id, for every node with a row in the window */
-    Map<String, Long> perNode() {
-        return perNode;
-    }
-
-    /** @return whether the count can be trusted as complete, so a zero or low count is evidence */
-    boolean complete() {
-        return complete;
+    static Windows judge(List<MatchSample> rows, long length, long firstEnd, long lastEnd, long first, Instant now,
+            long allowance) {
+        return new Windows(rows, length, firstEnd, lastEnd, first, now, allowance);
     }
 
     /**
-     * @param before the same node's previous row, or {@code null} when it was
-     *               not read
-     * @return the row's lines whose second is in the window, or {@code null}
-     *         when they cannot be told apart from lines outside it
+     * Every window ending from {@code firstEnd} through {@code lastEnd}, kept
+     * as each node's counted seconds and the uncovered stretches the rows
+     * hold, in primitive arrays, so its size follows the rows and their
+     * seconds, not the window's length: about 16 bytes a counted second.
      */
-    private static Long linesInside(MatchSample row, MatchSample before, Instant start, Instant end) {
-        if (row.matchCount() <= 0) {
-            return 0L;
-        }
-        Map<Long, Long> seconds = seconds(row);
-        if (seconds != null) {
-            long inside = 0L;
-            for (Map.Entry<Long, Long> second : seconds.entrySet()) {
-                if (second.getKey() >= start.getEpochSecond() && second.getKey() <= end.getEpochSecond()) {
-                    inside += second.getValue();
+    static final class Windows {
+        private final List<MatchSample> rows;
+        private final long length;
+        private final long firstEnd;
+        private final long lastEnd;
+        private final long first;
+        private final long start;
+        /** Each node's lines by second, in the order the rows list the nodes. */
+        private final List<LogWindowNodeCounts> nodes = new ArrayList<>();
+        /** Stretches of seconds no row covers or that may hold a lost line: merged, ascending, inclusive. */
+        private final long[] uncoveredFrom;
+        private final long[] uncoveredTo;
+        private final boolean everyNodeWriting;
+
+        private Windows(List<MatchSample> rows, long length, long firstEnd, long lastEnd, long first, Instant now,
+                long allowance) {
+            this.rows = rows;
+            this.length = length;
+            this.firstEnd = firstEnd;
+            this.lastEnd = lastEnd;
+            this.first = first;
+            this.start = firstEnd - length;
+            long counted = Math.max(start, first);
+            List<long[]> uncovered = new ArrayList<>();
+            boolean writing = !rows.isEmpty();
+            long allowanceMillis = allowance * 1000L;
+            long writingSince = now.toEpochMilli() - allowanceMillis;
+            LogWindowNodeCounts node = null;
+            long previousWritten = 0;
+            // Each row's JSON is read once, here. A node's rows are listed together.
+            for (int i = 0; i < rows.size(); i++) {
+                MatchSample row = rows.get(i);
+                boolean firstOfNode = i == 0 || !rows.get(i - 1).nodeId().equals(row.nodeId());
+                MatchSample previous = firstOfNode ? null : rows.get(i - 1);
+                MatchSample after = i + 1 < rows.size() && rows.get(i + 1).nodeId().equals(row.nodeId())
+                        ? rows.get(i + 1) : null;
+                if (firstOfNode) {
+                    node = new LogWindowNodeCounts(row.nodeId(), pairsAtMost(rows, i));
+                    nodes.add(node);
+                }
+                long at = row.sampleTime().toEpochMilli();
+                Stored stored = Stored.read(row, node, counted, lastEnd);
+                long written = stored.writtenAt(row);
+                long since = previous == null ? start : floorSecond(previous.sampleTime().toEpochMilli());
+                if (previous == null) {
+                    uncovered.add(new long[] {start, ceilSecond(at) - 1}); // before the node's first row read
+                } else if (written - previousWritten > allowanceMillis) {
+                    uncovered.add(new long[] {since, ceilSecond(at) - 1}); // the node wrote nothing for a while
+                }
+                if (after == null && written < writingSince) {
+                    writing = false; // a node that stopped writing
+                }
+                if (!row.complete()) {
+                    // A line it lost was logged after the node's previous row and no later than the row says.
+                    uncovered.add(new long[] {since, floorSecond(Math.max(at, stored.lostUntil(row, after)))});
+                }
+                if (!stored.hasSeconds() && row.matchCount() > 0) {
+                    // Its lines' own seconds weren't kept (more than a row keeps, after a long write
+                    // outage): they count at the row's own second, and every window that could hold
+                    // one is incomplete, up to the drain of the row's flush (see the class comment).
+                    long second = floorSecond(at);
+                    if (second >= counted && second < lastEnd) {
+                        node.add(second, row.matchCount());
+                    }
+                    long drained = Math.max(at + LogPipeline.APPENDER_MARGIN_MILLIS, written);
+                    if (stored.until() != null) {
+                        drained = Math.max(drained, stored.until());
+                    }
+                    uncovered.add(new long[] {since, floorSecond(drained)});
+                }
+                previousWritten = written;
+                if (after == null) {
+                    node.finish();
                 }
             }
-            return inside;
+            this.everyNodeWriting = writing;
+            List<long[]> merged = merge(uncovered, start, lastEnd - 1);
+            this.uncoveredFrom = new long[merged.size()];
+            this.uncoveredTo = new long[merged.size()];
+            for (int i = 0; i < merged.size(); i++) {
+                uncoveredFrom[i] = merged.get(i)[0];
+                uncoveredTo[i] = merged.get(i)[1];
+            }
         }
-        // No usable per-second counts: the whole interval, from the previous row to this one.
-        if (before != null && !before.sampleTime().isBefore(end)) {
-            return 0L; // wholly after the window
+
+        /** Clips the stretches to the seconds read and merges those that touch. */
+        private static List<long[]> merge(List<long[]> stretches, long from, long to) {
+            List<long[]> clipped = new ArrayList<>();
+            for (long[] stretch : stretches) {
+                long lo = Math.max(stretch[0], from);
+                long hi = Math.min(stretch[1], to);
+                if (lo <= hi) {
+                    clipped.add(new long[] {lo, hi});
+                }
+            }
+            clipped.sort((x, y) -> Long.compare(x[0], y[0]));
+            List<long[]> merged = new ArrayList<>();
+            for (long[] stretch : clipped) {
+                long[] last = merged.isEmpty() ? null : merged.get(merged.size() - 1);
+                if (last != null && stretch[0] <= last[1] + 1) {
+                    last[1] = Math.max(last[1], stretch[1]);
+                } else {
+                    merged.add(stretch);
+                }
+            }
+            return merged;
         }
-        boolean inside = before != null && !before.sampleTime().isBefore(start) && !row.sampleTime().isAfter(end);
-        return inside ? row.matchCount() : null;
+
+        long firstEnd() {
+            return firstEnd;
+        }
+
+        long lastEnd() {
+            return lastEnd;
+        }
+
+        /** The lines counted in the window ending at {@code end}. */
+        long count(long end) {
+            return linesBetween(end - length, end);
+        }
+
+        /** Whether the window ending at {@code end} was watched throughout and lost no line. */
+        boolean complete(long end) {
+            if (!everyNodeWriting) {
+                return false;
+            }
+            // The first stretch ending at or after the window's first second must start after its last.
+            int i = firstAtOrAfter(uncoveredTo, uncoveredTo.length, end - length);
+            return i == uncoveredTo.length || uncoveredFrom[i] > end - 1;
+        }
+
+        /** The lines counted in the seconds from {@code from} up to {@code to}, by their own second. */
+        long linesBetween(long from, long to) {
+            long lines = 0;
+            for (LogWindowNodeCounts node : nodes) {
+                lines += node.linesBetween(from, to);
+            }
+            return lines;
+        }
+
+        /**
+         * The window ends from {@code firstEnd} through {@code lastEnd}, cut
+         * where a window's count or completeness can change: the last end of
+         * each piece, ascending, and every window of a piece has the same count
+         * and the same completeness. One bit per window end marks the cuts,
+         * and the ends are read from the bits as they are asked for.
+         */
+        PrimitiveIterator.OfLong pieceEnds() {
+            BitSet cuts = new BitSet(Math.toIntExact(lastEnd - firstEnd + 1)); // bit k: a piece starts at firstEnd + k
+            cuts.set(0);
+            for (LogWindowNodeCounts node : nodes) {
+                for (int k = 0; k < node.size(); k++) {
+                    cut(cuts, node.second(k) + 1);           // the first window holding it
+                    cut(cuts, node.second(k) + length + 1);  // the first window past it
+                }
+            }
+            for (int i = 0; i < uncoveredFrom.length; i++) {
+                cut(cuts, uncoveredFrom[i] + 1);
+                cut(cuts, uncoveredTo[i] + length + 1);
+            }
+            return new PrimitiveIterator.OfLong() {
+                /** The next piece's first end, as a bit; {@code -1} once the last piece is next. */
+                private int next = cuts.nextSetBit(1);
+                private boolean done;
+
+                @Override
+                public boolean hasNext() {
+                    return !done;
+                }
+
+                @Override
+                public long nextLong() {
+                    if (done) {
+                        throw new NoSuchElementException();
+                    }
+                    if (next < 0) {
+                        done = true;
+                        return lastEnd;
+                    }
+                    long end = firstEnd + next - 1;
+                    next = cuts.nextSetBit(next + 1);
+                    return end;
+                }
+            };
+        }
+
+        private void cut(BitSet cuts, long end) {
+            if (end > firstEnd && end <= lastEnd) {
+                cuts.set((int) (end - firstEnd));
+            }
+        }
+
+        /** The window ending at {@code end}, by node, for the alert's details. */
+        Map<String, Long> perNode(long end) {
+            Map<String, Long> perNode = new TreeMap<>();
+            long from = Math.max(end - length, first);
+            for (LogWindowNodeCounts node : nodes) {
+                perNode.merge(node.nodeId(), node.linesBetween(from, end), Long::sum);
+            }
+            return perNode;
+        }
+
+        /**
+         * Each node's newest time that a row holding a line of the window
+         * ending at {@code end} can have: its first row at or after the end,
+         * since a later row's lines all come after that one.
+         */
+        Map<String, Instant> rowsHoldingTheWindowEndBy(long end) {
+            Map<String, Instant> to = new TreeMap<>();
+            Instant windowEnd = Instant.ofEpochSecond(end);
+            for (MatchSample row : rows) {
+                Instant reached = to.get(row.nodeId());
+                if (reached == null || reached.isBefore(windowEnd)) {
+                    to.put(row.nodeId(), row.sampleTime());
+                }
+            }
+            return to;
+        }
     }
 
-    /** @return the row's per-second counts, or {@code null} when absent, unreadable or not adding up to its count */
-    private static Map<Long, Long> seconds(MatchSample row) {
-        if (row.secondCounts() == null || row.secondCounts().isBlank()) {
-            return null;
-        }
-        try {
-            JsonNode stored = Json.mapper().readTree(row.secondCounts());
-            if (stored == null || !stored.isObject()) {
-                return null;
+    /**
+     * The most (second, lines) pairs the node whose rows start at {@code i}
+     * can add: per row, one per field of its stored JSON (each field has a
+     * colon) or the one a row without per-second counts adds. Read from the
+     * text without parsing it.
+     */
+    private static int pairsAtMost(List<MatchSample> rows, int i) {
+        String nodeId = rows.get(i).nodeId();
+        long pairs = 0;
+        for (int j = i; j < rows.size() && rows.get(j).nodeId().equals(nodeId); j++) {
+            String json = rows.get(j).secondCounts();
+            pairs++;
+            for (int c = 0; json != null && c < json.length(); c++) {
+                if (json.charAt(c) == ':') {
+                    pairs++;
+                }
             }
-            Map<Long, Long> seconds = new TreeMap<>();
+        }
+        return (int) Math.min(pairs, Integer.MAX_VALUE - 8);
+    }
+
+    /**
+     * What a row's stored JSON says, read once: whether it holds per-second
+     * counts that add up to its count (those in range go straight into its
+     * node's counts), its {@code until} and its {@code written}. The keys
+     * {@code until} and {@code written} are not seconds.
+     */
+    private record Stored(boolean hasSeconds, Long until, Long written) {
+        private static final Stored NONE = new Stored(false, null, null);
+
+        /** @param node where the per-second counts from {@code from} up to {@code to} go, or {@code null} */
+        static Stored read(MatchSample row, LogWindowNodeCounts node, long from, long to) {
+            if (row.secondCounts() == null || row.secondCounts().isBlank()) {
+                return NONE;
+            }
+            JsonNode stored;
+            try {
+                stored = COUNT_ROWS.readTree(row.secondCounts());
+            } catch (Exception unreadable) {
+                return NONE;
+            }
+            if (stored == null || !stored.isObject()) {
+                return NONE;
+            }
+            Long until = longValue(stored.get(LogMatchFlushJob.UNTIL));
+            Long written = longValue(stored.get(LogMatchFlushJob.WRITTEN));
+            int mark = node == null ? 0 : node.size();
             long total = 0L;
+            boolean seconds = true;
             for (Iterator<Map.Entry<String, JsonNode>> fields = stored.fields(); fields.hasNext(); ) {
                 Map.Entry<String, JsonNode> field = fields.next();
+                if (LogMatchFlushJob.UNTIL.equals(field.getKey()) || LogMatchFlushJob.WRITTEN.equals(field.getKey())) {
+                    continue;
+                }
+                long second;
+                try {
+                    second = Long.parseLong(field.getKey());
+                } catch (NumberFormatException notASecond) {
+                    seconds = false;
+                    break;
+                }
                 long matches = field.getValue().asLong();
-                seconds.put(Long.parseLong(field.getKey()), matches);
                 total += matches;
+                if (node != null && second >= from && second < to) {
+                    node.add(second, matches);
+                }
             }
-            return total == row.matchCount() ? seconds : null;
-        } catch (Exception e) {
-            return null;
+            seconds &= total == row.matchCount();
+            if (!seconds && node != null) {
+                node.truncate(mark);
+            }
+            return new Stored(seconds, until, written);
         }
+
+        private static Long longValue(JsonNode value) {
+            return value != null && value.canConvertToLong() ? value.asLong() : null;
+        }
+
+        /**
+         * When the row was written, in epoch milliseconds: its {@code written},
+         * kept when a matcher backlog held its time back, or else its time,
+         * which is then within a second of the write.
+         */
+        long writtenAt(MatchSample row) {
+            long at = row.sampleTime().toEpochMilli();
+            return written != null ? Math.max(written, at) : at;
+        }
+
+        /**
+         * The latest moment, in epoch milliseconds, a line an incomplete row
+         * is missing could have been logged: its {@code until}, or, for a row
+         * written before that was kept, the node's next row's time (its own
+         * when newest).
+         */
+        long lostUntil(MatchSample row, MatchSample after) {
+            return until != null ? until : (after != null ? after : row).sampleTime().toEpochMilli();
+        }
+    }
+
+    /** When a row was written, in epoch milliseconds; see {@link Stored#writtenAt}. */
+    static long writtenAt(MatchSample row) {
+        return Stored.read(row, null, 0, 0).writtenAt(row);
+    }
+
+    /** Index of the first of the first {@code size} values at or after {@code x}, in an ascending array. */
+    static int firstAtOrAfter(long[] values, int size, long x) {
+        int low = 0;
+        int high = size;
+        while (low < high) {
+            int middle = (low + high) >>> 1;
+            if (values[middle] < x) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        return low;
+    }
+
+    private static long floorSecond(long millis) {
+        return Math.floorDiv(millis, 1000L);
+    }
+
+    private static long ceilSecond(long millis) {
+        return -Math.floorDiv(-millis, 1000L);
     }
 }

@@ -20,6 +20,7 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -68,6 +69,7 @@ final class MapperStatementMatrix {
                 () -> verifyActivityTimestampPages(database, sessions, seed),
                 () -> verifyServerSubjects(database, sessions, seed),
                 () -> verifyAlertKinds(database, sessions, seed),
+                () -> verifyNotificationPages(database, sessions, seed),
                 () -> verifyMatchSamples(database, sessions, seed),
                 () -> {
                     if (database.vendor().equals("mysql")) verifyMysqlTemporalResultValues(database, sessions, seed);
@@ -202,6 +204,54 @@ final class MapperStatementMatrix {
                     assertTrue(recent.stream().noneMatch(id -> ids.containsValue(id) && !id.equals(expected.getValue())),
                             vendor + " recent " + expected.getKey() + " returned the other kind");
                 }
+            } finally {
+                session.rollback();
+                connection.rollback();
+                session.close();
+            }
+        }
+    }
+
+    /**
+     * A hundred notifications with the same time, read in four 25-row pages
+     * and in the recent list: every one exactly once, newest id first. Without
+     * the id breaking the tie, PostgreSQL returned 99 of the 100.
+     */
+    private static void verifyNotificationPages(DatabaseMatrixSupport.MatrixDatabase database,
+            SqlSessionFactory sessions, Seed seed) throws Exception {
+        String vendor = database.vendor();
+        try (Connection connection = database.open()) {
+            connection.setAutoCommit(false);
+            SqlSession session = sessions.openSession(connection);
+            try {
+                List<Long> inserted = new ArrayList<>();
+                for (int i = 0; i < 100; i++) {
+                    Map<String, Object> event = parameters(seed);
+                    event.put("event_kind", "NOTIFICATION");
+                    session.insert("Sentinel.insertAlertEvent", event);
+                    inserted.add(((Number) event.get("id")).longValue());
+                }
+                List<Long> expected = new ArrayList<>(inserted);
+                expected.sort(Comparator.reverseOrder());
+                List<Long> paged = new ArrayList<>();
+                for (int page = 0; page < 4; page++) {
+                    Map<String, Object> filter = new HashMap<>();
+                    filter.put("monitorId", seed.monitorId());
+                    filter.put("kind", "NOTIFICATION");
+                    filter.put("sortColumn", "opened_time");
+                    filter.put("sortDir", "DESC");
+                    filter.put("offset", page * 25);
+                    filter.put("limit", 25);
+                    session.<Map<String, Object>>selectList("Sentinel.listAlertEvents", filter)
+                            .forEach(row -> paged.add(((Number) row.get("id")).longValue()));
+                }
+                assertEquals(expected, paged, vendor + " paged notifications");
+                Map<String, Object> recent = new HashMap<>();
+                recent.put("kind", "NOTIFICATION");
+                recent.put("limit", 100);
+                List<Long> newest = session.<Map<String, Object>>selectList("Sentinel.listRecentAlertEvents", recent)
+                        .stream().map(row -> ((Number) row.get("id")).longValue()).filter(inserted::contains).toList();
+                assertEquals(expected, newest, vendor + " recent notifications");
             } finally {
                 session.rollback();
                 connection.rollback();
@@ -525,17 +575,24 @@ final class MapperStatementMatrix {
                     query.put("to", end);
                     query.put("limit", 2);
                     List<Timestamp> all = new ArrayList<>();
+                    List<List<Timestamp>> pages = new ArrayList<>();
+                    List<Timestamp> expectedRows = java.util.stream.IntStream.rangeClosed(0, 4)
+                            .mapToObj(second -> Timestamp.from(start.toInstant().plusSeconds(second))).toList();
                     KnownFailure.SQL_SERVER_PAGING.check(database.vendor(), "listActivitySampleTimes paging", () -> {
-                        for (int pageSize : new int[] {2, 2, 1, 0}) {
+                        // Every page up to the first short one (at most ten), so the evidence is whole.
+                        for (int read = 0; read < 10; read++) {
                             List<Timestamp> page = session.selectList("Sentinel.listActivitySampleTimes", query);
-                            assertEquals(pageSize, page.size(), database.vendor() + " timestamp page bound");
+                            pages.add(page);
                             all.addAll(page);
-                            if (!page.isEmpty()) query.put("after", page.get(page.size() - 1));
+                            if (page.size() < 2) break;
+                            query.put("after", page.get(page.size() - 1));
                         }
-                        assertEquals(java.util.stream.IntStream.rangeClosed(0, 4)
-                                .mapToObj(second -> Timestamp.from(start.toInstant().plusSeconds(second))).toList(), all,
-                                database.vendor() + " inclusive bounds, strict cursor and duplicate elimination");
-                    });
+                        // The pages themselves in every message, so a failure says what the database returned.
+                        assertEquals(List.of(2, 2, 1), pages.stream().map(List::size).toList(),
+                                database.vendor() + " timestamp page bound, pages " + pages);
+                        assertEquals(expectedRows, all, database.vendor()
+                                + " inclusive bounds, strict cursor and duplicate elimination, pages " + pages);
+                    }, () -> KnownFailure.isIssue77(pages, expectedRows, 2));
                     MatrixEvidenceSupport.observation(database.vendor(), "activity-timestamp-pages", all);
                 } finally {
                     session.rollback();

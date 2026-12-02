@@ -5,6 +5,7 @@
  */
 package org.openintegrationengine.plugins.sentinel.server.log;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -35,6 +36,15 @@ public final class LogPipeline {
 
     /** How long a stop waits for its final flush: a database that does not answer must not hold up the stop. */
     static final long FINAL_FLUSH_MILLIS = 5_000;
+
+    /**
+     * How far before the flush a row's coverage ends at the latest. The engine
+     * stamps a line when it creates it, a moment before Sentinel's appender,
+     * which runs ahead of the engine's own appenders (see
+     * {@link LogEventAppender}), copies it, so a line can be a moment older
+     * than the queue knows.
+     */
+    public static final long APPENDER_MARGIN_MILLIS = 1_000;
 
     private static final LogPipeline INSTANCE = new LogPipeline(new MirthLog4jFilter(), System::nanoTime);
 
@@ -162,6 +172,22 @@ public final class LogPipeline {
         return complete;
     }
 
+    /**
+     * Where the row a flush is about to write says this node's counting has
+     * reached: every line logged before it has been counted, or dropped and
+     * the row marked incomplete. That is the oldest line still queued or
+     * being checked, at most {@link #APPENDER_MARGIN_MILLIS} before
+     * {@code now}, and never before an earlier row's. Called before the drain;
+     * lines counted after it count at no earlier time (see
+     * {@link LogMatchCounter#cover}).
+     */
+    Instant coveredThrough(Instant now) {
+        long through = Math.min(queue.oldestPendingMillis(), now.toEpochMilli() - APPENDER_MARGIN_MILLIS);
+        through = Math.max(through, counter.covered());
+        counter.cover(through);
+        return Instant.ofEpochMilli(through);
+    }
+
     /** Changes the queue's capacity; lines already queued stay. */
     public void resize(int queueCapacity) {
         queue.resize(queueCapacity);
@@ -170,6 +196,11 @@ public final class LogPipeline {
     /** Loads the monitors to match and lets in only lines one of them could match. */
     void refresh(List<Monitor> monitors) {
         queue.setGate(counter.refresh(monitors));
+    }
+
+    /** @param switchedMillis when this node switches to these definitions; see {@link LogMatchCounter#refresh(List, long)} */
+    void refresh(List<Monitor> monitors, long switchedMillis) {
+        queue.setGate(counter.refresh(monitors, switchedMillis));
     }
 
     /**

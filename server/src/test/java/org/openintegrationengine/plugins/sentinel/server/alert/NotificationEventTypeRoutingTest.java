@@ -195,9 +195,10 @@ class NotificationEventTypeRoutingTest {
         action.setActionType(ActionType.EMAIL);
         action.setConfigJson("{\"recipients\":\"ops@example.com\"}");
         action.setOperationMode(OperationMode.ON_PROBLEM);
-        if (eventType != null) {
-            action.setConditionJson("[{\"field\":\"EVENT_TYPE\",\"operator\":\"=\",\"value\":\"" + eventType + "\"}]");
-        }
+        // A Log alert reaches only actions that name Log.
+        String namesLog = "{\"field\":\"MONITOR_TYPE\",\"operator\":\"=\",\"value\":\"LOG_EVENTS\"}";
+        action.setConditionJson(eventType == null ? "[" + namesLog + "]"
+                : "[" + namesLog + ",{\"field\":\"EVENT_TYPE\",\"operator\":\"=\",\"value\":\"" + eventType + "\"}]");
         return action;
     }
 }

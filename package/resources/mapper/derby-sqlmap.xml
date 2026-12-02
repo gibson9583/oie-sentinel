@@ -410,7 +410,7 @@
              ONLY because the Java caller allow-lists sortColumn to one of
              "opened_time"|"severity"|"channel_id" and sortDir to "ASC"|"DESC" before this
              statement is ever invoked — never accept these values from user input unvalidated. -->
-        ORDER BY ${sortColumn} ${sortDir}
+        ORDER BY ${sortColumn} ${sortDir}, id ${sortDir}
         OFFSET #{offset} ROWS FETCH NEXT #{limit} ROWS ONLY
     </select>
 
@@ -481,7 +481,7 @@
                resolved_time, acknowledged_by, acknowledged_time, ack_comment, details_json, suppressed, problem_pending, resolution_pending
         FROM sentinel_alert_event
         <if test="kind != null">WHERE event_kind = #{kind}</if>
-        ORDER BY opened_time DESC
+        ORDER BY opened_time DESC, id DESC
         OFFSET 0 ROWS FETCH NEXT #{limit} ROWS ONLY
     </select>
 

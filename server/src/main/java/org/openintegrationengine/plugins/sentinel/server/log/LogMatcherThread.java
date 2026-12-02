@@ -104,12 +104,24 @@ final class LogMatcherThread {
     /** Matches everything queued, on the calling thread. @return how many lines it took */
     int processQueued() {
         int processed = 0;
-        LogQueue.Line line;
-        while (!Thread.currentThread().isInterrupted() && (line = queue.poll()) != null) {
-            process(line);
+        while (!Thread.currentThread().isInterrupted() && processNext()) {
             processed++;
         }
         return processed;
+    }
+
+    /** Matches the oldest queued line, on the calling thread. @return false when the queue was empty */
+    boolean processNext() {
+        LogQueue.Line line = queue.take();
+        if (line == null) {
+            return false;
+        }
+        try {
+            process(line);
+        } finally {
+            queue.done(line);
+        }
+        return true;
     }
 
     private void process(LogQueue.Line line) {

@@ -13,10 +13,13 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Consumer;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
 
 import com.mirth.connect.server.util.SqlConfig;
 
@@ -182,13 +185,89 @@ public final class ActionRepository {
      * @param id database id of the action to delete
      * @throws RepositoryException on persistence failure
      */
-    public static void deleteAction(int id) {
+    public static List<Action> deleteAction(int id) {
+        return deleteAction(id, stored -> { });
+    }
+
+    /**
+     * Deletes an action by id once {@code check} accepts it. The check runs
+     * under the delete's locks, before anything is written, with the stored
+     * action as it is then ({@code null} if it is gone), so no save can change
+     * the action between the check and the delete. What the check throws ends
+     * the delete and is rethrown as it is.
+     *
+     * @param id    database id of the action to delete
+     * @param check the check of the stored action
+     * @throws RepositoryException on persistence failure
+     */
+    public static List<Action> deleteAction(int id, Consumer<Action> check) {
+        // One transaction. The actions escalating to this one keep their delay,
+        // and their target becomes the deleted id's negative: no action has a
+        // negative id, so a later action given this id (some databases reuse
+        // one) never inherits the escalation, and the editor can still say
+        // the target was deleted.
+        //
+        // Every lock is taken first, in ascending id order as validateDispatch
+        // and a save take theirs, and every write after it is by key. A plain
+        // read under the locks finds the sources again; it waits on no lock a
+        // save or a dispatch holds, since they lock before they write. A write
+        // that scanned the table would lock rows in key order instead, and
+        // could deadlock with a save holding one of them. A source that
+        // appeared since the first read (its save had to lock this action, so
+        // it committed before this delete locked it) means trying again with
+        // it locked too.
+        RuntimeException[] refused = {null};
         try {
-            SqlConfig.getInstance().getSqlSessionManager().delete(stmt("deleteAction"), id);
-        } catch (Exception e) {
+            for (int attempt = 0; attempt < 3; attempt++) {
+                Set<Integer> locked = new TreeSet<>(sourceIds(id));
+                locked.add(id);
+                List<Action> sources = new ArrayList<>();
+                boolean[] deleted = {false};
+                AlertLifecycleTransaction.execute(afterCommit -> {
+                    locked.forEach(ActionRepository::lockAction);
+                    try {
+                        check.accept(getAction(id));
+                    } catch (RuntimeException refusal) {
+                        refused[0] = refusal;
+                        throw refusal;
+                    }
+                    Set<Integer> current = sourceIds(id);
+                    if (!locked.containsAll(current)) {
+                        return;
+                    }
+                    for (Integer sourceId : current) {
+                        Action source = getAction(sourceId);
+                        source.setEscalateToActionId(-id);
+                        updateAction(source);
+                        sources.add(source);
+                    }
+                    SqlConfig.getInstance().getSqlSessionManager().delete(stmt("deleteAction"), id);
+                    deleted[0] = true;
+                });
+                if (deleted[0]) {
+                    return sources;
+                }
+            }
+            throw new IllegalStateException("Actions kept changing their escalation to action " + id
+                    + " during its delete; try again");
+        } catch (RuntimeException e) {
+            if (e == refused[0]) {
+                throw e;
+            }
             log.error("Failed to delete action {}", id, e);
-            throw new RepositoryException(e);
+            throw e instanceof RepositoryException ? e : new RepositoryException(e);
         }
+    }
+
+    /** The ids of the actions escalating to this one, from a plain read. */
+    private static Set<Integer> sourceIds(int id) {
+        Set<Integer> ids = new TreeSet<>();
+        for (Action action : listActions(null)) {
+            if (Integer.valueOf(id).equals(action.getEscalateToActionId())) {
+                ids.add(action.getId());
+            }
+        }
+        return ids;
     }
 
     // ========== Map <-> DTO Conversion ==========
