@@ -1,0 +1,192 @@
+// OIE Sentinel: the Problems detail, the Dashboard's inline problem detail and the
+// Notifications detail all re-read their problem every 30 seconds while the
+// Sentinel view is open, and stop on unmount. A re-read that fails (403 or 404
+// after the user's access changed) drops the matched lines, and in the Problems
+// detail also the Acknowledge and Resolve buttons and any pending confirmation.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { load, textOf, mountHooks, settle } from './harness.mjs';
+
+const problems = await load('web/pages/problems.jsx', 'export { platform, ProblemDetailPane };');
+const dashboard = await load('web/pages/dashboard.jsx', 'export { platform, ProblemInline };');
+const notifications = await load('web/pages/notifications.jsx', 'export { platform, NotificationDetail };');
+
+const LINE = 'ORA-00942 on the ADT feed';
+const event = (extra) => ({
+    id: 31, monitorId: 7, kind: 'PROBLEM', status: 'PROBLEM', severity: 'HIGH', subjectType: 'SERVER', channelId: null,
+    message: '1 matching log line', openedTime: '2026-11-21T10:00:00Z',
+    detailsJson: JSON.stringify({ condition: 'AT_LEAST', count: 1, threshold: 1, windowSeconds: 300,
+        matches: [{ time: '2026-11-21T10:00:00Z', node: 'node-a', level: 'ERROR', logger: 'db', message: LINE }] }),
+    ...extra,
+});
+const detail = (ev) => ({ event: ev, monitorName: 'Errors', monitorType: 'LOG_EVENTS', channelName: 'Log', dispatches: [] });
+
+/* One scenario's host: the api answers the detail until `fail` is set, the poll timers are recorded. */
+function host(mod, ev) {
+    const state = { fail: false, requests: [], timers: [] };
+    const saved = { get: mod.platform.api.get, post: mod.platform.api.post, store: mod.platform.store.getState,
+        setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval };
+    mod.platform.api.get = async (path) => {
+        state.requests.push(`GET ${path}`);
+        if (path.endsWith('/core/users')) return [];
+        if (state.fail) throw new Error('HTTP 403 Forbidden');
+        return detail(ev);
+    };
+    mod.platform.api.post = async (path) => { state.requests.push(`POST ${path}`); return {}; };
+    mod.platform.store.getState = () => ({ id: 1 });
+    globalThis.__sentinelRouter.path = '/sentinel/problems';
+    globalThis.setInterval = (fn, ms) => { const t = { fn, ms, cleared: false }; state.timers.push(t); return t; };
+    globalThis.clearInterval = (t) => { if (t) t.cleared = true; };
+    state.restore = () => {
+        mod.platform.api.get = saved.get; mod.platform.api.post = saved.post; mod.platform.store.getState = saved.store;
+        globalThis.setInterval = saved.setInterval; globalThis.clearInterval = saved.clearInterval;
+        globalThis.__sentinelRouter.path = '/';
+    };
+    state.polls = () => state.timers.filter((t) => t.ms === 30000 && !t.cleared);
+    state.detailReads = () => state.requests.filter((r) => /GET .*\/problems\/31$/.test(r)).length;
+    return state;
+}
+const buttons = (tree) => tree.filter((n) => n && n.type === 'button').map((n) => textOf(n));
+
+const NOTE_HINT = 'Matched lines are not shown because the notification could not be refreshed.';
+const PROBLEM_HINT = 'Matched lines are not shown because the problem could not be refreshed.';
+
+/* Opens a detail, lets it load, then fails one poll tick. */
+async function failedRefresh(mod, component, props, ev) {
+    const h = host(mod, ev);
+    const view = mountHooks(mod, component);
+    try {
+        view.render(props);
+        await settle();
+        const loaded = view.render(props);
+        const reads = h.detailReads();
+        assert.ok(textOf(loaded).includes(LINE), 'control: the lines show after the first read');
+        assert.equal(h.polls().length, 1, 'one 30s poll is running');
+        h.fail = true;
+        h.polls()[0].fn();
+        view.render(props); // the tick re-runs the read
+        await settle();
+        const failed = view.render(props);
+        assert.equal(h.detailReads(), reads + 1, 'the poll read the detail again');
+        view.unmount();
+        assert.equal(h.polls().length, 0, 'the poll stops on unmount');
+        return { loaded, failed };
+    } finally {
+        h.restore();
+    }
+}
+
+test('the Dashboard inline detail re-reads on a poll and drops the matched lines when the re-read fails', async () => {
+    const { failed } = await failedRefresh(dashboard, dashboard.ProblemInline,
+        { problem: event(), channelNameOf: () => '?', onBack: () => {} }, event());
+    const shown = textOf(failed);
+    assert.equal(shown.includes(LINE), false, shown);
+    assert.ok(shown.includes(PROBLEM_HINT), shown);
+    assert.ok(shown.includes('HTTP 403 Forbidden'), shown);
+});
+
+test('the Notifications detail re-reads on a poll and drops the matched lines when the re-read fails', async () => {
+    const note = event({ id: 31, kind: 'NOTIFICATION', status: 'RESOLVED' });
+    const { failed } = await failedRefresh(notifications, notifications.NotificationDetail,
+        { item: note, label: 'Log', onBack: () => {} }, note);
+    const shown = textOf(failed);
+    assert.equal(shown.includes(LINE), false, shown);
+    assert.ok(shown.includes(NOTE_HINT), shown);
+    assert.ok(shown.includes('HTTP 403 Forbidden'), shown);
+});
+
+test('a poll stops reading when the view is not the Sentinel view', async () => {
+    const h = host(notifications, event());
+    const view = mountHooks(notifications, notifications.NotificationDetail);
+    try {
+        const props = { item: event(), label: 'Log', onBack: () => {} };
+        view.render(props);
+        await settle();
+        const reads = h.detailReads();
+        globalThis.__sentinelRouter.path = '/dashboard';
+        h.polls()[0].fn();
+        view.render(props);
+        await settle();
+        assert.equal(h.detailReads(), reads, 'no read off the Sentinel view');
+    } finally {
+        view.unmount();
+        h.restore();
+    }
+});
+
+test('a pending Acknowledge is cancelled when the detail refresh fails, and no request is sent', async () => {
+    const h = host(problems, event());
+    const view = mountHooks(problems, problems.ProblemDetailPane);
+    const dialogs = [];
+    globalThis.__sentinelModal = (opts) => { const m = { opts, closed: false, close() { m.closed = true; } }; dialogs.push(m); return m; };
+    const props = { id: 31, onBack: () => {}, onChanged: () => {} };
+    try {
+        view.render(props);
+        await settle();
+        const tree = view.render(props);
+        const ack = tree.find((n) => n && n.type === 'button' && textOf(n) === 'Acknowledge');
+        assert.ok(ack, buttons(tree).join());
+        ack.props.onClick();
+        assert.equal(dialogs.length, 1, 'the confirmation is open');
+        h.fail = true;
+        h.polls()[0].fn();
+        await settle();
+        const failed = view.render(props);
+        assert.equal(buttons(failed).includes('Acknowledge'), false);
+        assert.ok(dialogs[0].closed, 'the confirmation was closed');
+        // A confirm click that still arrives sends nothing.
+        dialogs[0].opts.buttons[1].onClick();
+        await settle();
+        assert.deepEqual(h.requests.filter((r) => r.startsWith('POST')), [], h.requests.join());
+    } finally {
+        delete globalThis.__sentinelModal;
+        view.unmount();
+        h.restore();
+    }
+});
+
+test('a pending Resolve is cancelled the same way', async () => {
+    const h = host(problems, event());
+    const view = mountHooks(problems, problems.ProblemDetailPane);
+    const dialogs = [];
+    globalThis.__sentinelModal = (opts) => { const m = { opts, closed: false, close() { m.closed = true; } }; dialogs.push(m); return m; };
+    const props = { id: 31, onBack: () => {}, onChanged: () => {} };
+    try {
+        view.render(props);
+        await settle();
+        view.render(props).find((n) => n && n.type === 'button' && textOf(n) === 'Resolve').props.onClick();
+        assert.equal(dialogs.length, 1);
+        h.fail = true;
+        h.polls()[0].fn();
+        await settle();
+        view.render(props);
+        assert.ok(dialogs[0].closed, 'the confirmation was closed');
+        dialogs[0].opts.buttons[1].onClick();
+        await settle();
+        assert.deepEqual(h.requests.filter((r) => r.startsWith('POST')), [], h.requests.join());
+    } finally {
+        delete globalThis.__sentinelModal;
+        view.unmount();
+        h.restore();
+    }
+});
+
+test('a confirmed Acknowledge on a current detail still sends its request (control)', async () => {
+    const h = host(problems, event());
+    const view = mountHooks(problems, problems.ProblemDetailPane);
+    const dialogs = [];
+    globalThis.__sentinelModal = (opts) => { const m = { opts, close() {} }; dialogs.push(m); return m; };
+    const props = { id: 31, onBack: () => {}, onChanged: () => {} };
+    try {
+        view.render(props);
+        await settle();
+        view.render(props).find((n) => n && n.type === 'button' && textOf(n) === 'Acknowledge').props.onClick();
+        dialogs[0].opts.buttons[1].onClick();
+        await settle();
+        assert.deepEqual(h.requests.filter((r) => r.startsWith('POST')), ['POST /extensions/sentinel/problems/31/_acknowledge']);
+    } finally {
+        delete globalThis.__sentinelModal;
+        view.unmount();
+        h.restore();
+    }
+});

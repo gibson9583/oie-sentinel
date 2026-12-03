@@ -7,6 +7,7 @@ import static org.mockito.Mockito.*;
 
 import java.time.Instant;
 import java.util.Date;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
@@ -20,6 +21,9 @@ import org.quartz.SimpleTrigger;
 import org.quartz.Trigger;
 import org.quartz.TriggerKey;
 import com.mirth.connect.server.controllers.ConfigurationController;
+import org.openintegrationengine.plugins.sentinel.server.db.MonitorRepository;
+import org.openintegrationengine.plugins.sentinel.server.log.LogEventAppender;
+import org.openintegrationengine.plugins.sentinel.server.log.LogMatchFlushJob;
 import org.openintegrationengine.plugins.sentinel.server.service.SettingsService;
 import org.openintegrationengine.plugins.sentinel.shared.model.SentinelSettings;
 
@@ -81,6 +85,114 @@ class SentinelSchedulerCadenceTest {
         if (scenario.equals("collector-not-replaced")) runtime.reschedule(settings(10));
         else assertThrows(RuntimeException.class, () -> runtime.reschedule(settings(10)));
         assertEquals(scenario.equals("evaluator-fails") ? 10 : 30, runtime.getCollectorIntervalSeconds(Instant.now()));
+    }
+
+    /**
+     * A settings save reschedules the node that served it. Every other node's
+     * log flush reads the stored collector interval on each run and follows
+     * it, once.
+     */
+    @Test
+    void theNextLogFlushFollowsAStoredCollectorIntervalItWasNotRescheduledFor() throws Exception {
+        TriggerKey flushTrigger = TriggerKey.triggerKey("logMatchFlushTrigger", "sentinel");
+        runtime.start(settings(30));
+        assertEquals(30_000L, ((SimpleTrigger) triggers.get(flushTrigger)).getRepeatInterval());
+        try (var instance = mockStatic(SentinelScheduler.class, CALLS_REAL_METHODS);
+                var stored = mockStatic(SettingsService.class);
+                var monitors = mockStatic(MonitorRepository.class);
+                var appender = mockStatic(LogEventAppender.class)) {
+            instance.when(SentinelScheduler::getInstance).thenReturn(runtime);
+            stored.when(SettingsService::get).thenReturn(settings(10));
+            monitors.when(() -> MonitorRepository.listMonitors(any(), any(), any(), any())).thenReturn(List.of());
+            appender.when(LogEventAppender::ensureAttached).thenReturn(false);
+            new LogMatchFlushJob().execute(null);
+            assertEquals(10_000L, ((SimpleTrigger) triggers.get(flushTrigger)).getRepeatInterval(),
+                    "the flush follows the stored interval");
+            new LogMatchFlushJob().execute(null);
+        }
+        verify(quartz, times(1)).rescheduleJob(eq(flushTrigger), any());
+        assertEquals(30_000L, ((SimpleTrigger) triggers.get(COLLECTOR)).getRepeatInterval(),
+                "the collector's trigger is the settings save's to change");
+    }
+
+    /**
+     * A flush reads the settings, then a save on this node stores 10 seconds
+     * and moves the trigger. The flush must not move it back to the 30 it
+     * read.
+     */
+    @Test
+    void aFlushDoesNotUndoASaveThatCameAfterItReadTheSettings() throws Exception {
+        TriggerKey flushTrigger = TriggerKey.triggerKey("logMatchFlushTrigger", "sentinel");
+        runtime.start(settings(30));
+        AtomicInteger reads = new AtomicInteger();
+        try (var instance = mockStatic(SentinelScheduler.class, CALLS_REAL_METHODS);
+                var stored = mockStatic(SettingsService.class);
+                var monitors = mockStatic(MonitorRepository.class);
+                var appender = mockStatic(LogEventAppender.class)) {
+            instance.when(SentinelScheduler::getInstance).thenReturn(runtime);
+            stored.when(SettingsService::get).thenAnswer(call -> {
+                if (reads.getAndIncrement() > 0) {
+                    return settings(10);
+                }
+                SentinelSettings read = settings(30);
+                runtime.reschedule(settings(10)); // the save, just after this read
+                return read;
+            });
+            monitors.when(() -> MonitorRepository.listMonitors(any(), any(), any(), any())).thenReturn(List.of());
+            appender.when(LogEventAppender::ensureAttached).thenReturn(false);
+            new LogMatchFlushJob().execute(null);
+        }
+        assertEquals(10_000L, ((SimpleTrigger) triggers.get(flushTrigger)).getRepeatInterval(),
+                "the saved interval stays");
+    }
+
+    /**
+     * The stored interval is read under the lock the save's reschedule takes:
+     * a save that stores after the read waits, then moves the trigger itself.
+     */
+    @Test
+    void aSaveWaitsWhileAFlushReadsAndAppliesTheStoredInterval() throws Exception {
+        TriggerKey flushTrigger = TriggerKey.triggerKey("logMatchFlushTrigger", "sentinel");
+        runtime.start(settings(30));
+        Thread save = new Thread(() -> runtime.reschedule(settings(10)), "settings-save");
+        save.setDaemon(true);
+        runtime.followLogFlushInterval(() -> {
+            save.start();
+            long until = System.currentTimeMillis() + 2_000;
+            while (save.getState() != Thread.State.BLOCKED && save.isAlive() && System.currentTimeMillis() < until) {
+                Thread.onSpinWait();
+            }
+            assertEquals(Thread.State.BLOCKED, save.getState(), "the save waits for the flush");
+            return 30; // read before the save stored 10
+        });
+        save.join(2_000);
+        assertEquals(10_000L, ((SimpleTrigger) triggers.get(flushTrigger)).getRepeatInterval(),
+                "the save's interval is the last one applied");
+    }
+
+    /** The moved trigger first fires an interval later, not at once. */
+    @Test
+    void theLogFlushMovesWithoutAnExtraFire() throws Exception {
+        TriggerKey flushTrigger = TriggerKey.triggerKey("logMatchFlushTrigger", "sentinel");
+        runtime.start(settings(30));
+        long before = System.currentTimeMillis();
+        runtime.followLogFlushInterval(() -> 10);
+        Trigger moved = triggers.get(flushTrigger);
+        assertTrue(moved.getStartTime().getTime() >= before + 10_000, "first fire one interval from now");
+    }
+
+    /** A flush still running while the scheduler shuts down leaves its trigger alone. */
+    @Test
+    void aFlushDuringShutdownLeavesItsTriggerAlone() throws Exception {
+        TriggerKey flushTrigger = TriggerKey.triggerKey("logMatchFlushTrigger", "sentinel");
+        runtime.start(settings(10));
+        doAnswer(call -> {
+            runtime.followLogFlushInterval(() -> 45);
+            return null;
+        }).when(quartz).shutdown(true);
+        runtime.shutdown();
+        verify(quartz, never()).rescheduleJob(eq(flushTrigger), any());
+        assertEquals(10_000L, ((SimpleTrigger) triggers.get(flushTrigger)).getRepeatInterval());
     }
 
     @Test

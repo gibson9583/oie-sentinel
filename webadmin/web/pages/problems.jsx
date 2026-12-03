@@ -19,9 +19,10 @@ import {
 import {
     canAcknowledge, toast, useApi, useDataTable, useUsernames, FilterBar,
     ChannelActivityPanel, DEFAULT_PROBLEM_FILTERS, SeverityChip, severityChipNode,
-    MONITOR_TYPE_META, fmtTime, fmtAgo,
+    MONITOR_TYPE_META, fmtTime, fmtAgo, isLogAlert, LOG_LABEL, dispatchOutcome,
 } from '../ui.jsx';
 import { readIntent, clearIntent } from '../host.jsx';
+import { MatchesPanel, matchDetailsOf } from './matches-panel.jsx';
 
 const React = platform.React;
 const { h, modal } = platform.ui;
@@ -30,9 +31,11 @@ const { h, modal } = platform.ui;
  * One dialog that both confirms the action and collects the optional
  * comment (ack/resolve want a confirm step, but confirm-then-prompt was two
  * popups and the inline input had no confirm at all). Resolves to the
- * trimmed comment ('' allowed) on confirm, null on cancel.
+ * trimmed comment ('' allowed) on confirm, null on cancel. A caller that must
+ * be able to withdraw the question passes a ref as `cancelRef`; while the
+ * dialog is open, `cancelRef.current()` closes it and resolves null.
  */
-function confirmWithComment({ title, message, okLabel, danger = false }) {
+function confirmWithComment({ title, message, okLabel, danger = false, cancelRef }) {
     return new Promise((resolve) => {
         const input = h('input', { type: 'text', placeholder: 'Optional' });
         const m = modal({
@@ -46,6 +49,7 @@ function confirmWithComment({ title, message, okLabel, danger = false }) {
                 { label: okLabel, primary: !danger, danger, onClick: () => resolve(input.value.trim()) },
             ],
         });
+        if (cancelRef) cancelRef.current = () => { cancelRef.current = null; resolve(null); m.close(); };
         input.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') { resolve(input.value.trim()); m.close(); }
         });
@@ -157,7 +161,8 @@ function buildColumns(namesRef) {
         },
         {
             key: 'channel', label: 'Channel',
-            render: (r) => namesRef.current.channels[r.channelId] || r.channelId || '—',
+            render: (r) => (isLogAlert(r) ? LOG_LABEL
+                : namesRef.current.channels[r.channelId] || r.channelId || '—'),
             sortValue: (r) => r.channelId || '',
         },
         {
@@ -251,9 +256,8 @@ export function ProblemsPage() {
             if (background) {
                 if (!failStreakRef.current) toast(`Problems refresh failed: ${errText(e)}`, 'info');
                 failStreakRef.current = true;
-            } else {
-                setError(errText(e));
             }
+            setError(errText(e));
         } finally {
             // A background request can supersede a foreground load. The
             // winning request owns the indicator even if it did not set it.
@@ -286,7 +290,11 @@ export function ProblemsPage() {
         emptyText: 'No problems match the current filters.',
         onSelect: (rows) => handlersRef.current.onSelect(rows),
     }), []);
-    const rows = data ? data.items : null;
+    /* Rows, pager and bulk actions come only from a list the last refresh could
+       read. After a failed refresh the earlier rows may be ones the user can no
+       longer see or act on, so they are hidden until a read succeeds. */
+    const listed = data && !error ? data : null;
+    const rows = listed ? listed.items : null;
     const { node, table } = useDataTable(columns, options, rows);
 
     handlersRef.current.onSelect = (rows_) => {
@@ -330,6 +338,20 @@ export function ProblemsPage() {
         const t = table();
         if (t) setSelCount(t.selectedRows().length);
     }, [rows, table]);
+    // A failed refresh drops the selection with the rows it was made on.
+    React.useEffect(() => {
+        const t = table();
+        if (error && t) t.clearSelection();
+        if (error) setSelCount(0);
+    }, [error, table]);
+    /* An open bulk Acknowledge or Resolve dialog is a question about the rows as
+       they were listed. When a refresh fails the question is withdrawn, and a
+       confirm that still arrives is dropped, so nothing is sent for rows the user
+       may no longer see. */
+    const bulkPendingRef = React.useRef(null);
+    const errorRef = React.useRef(null);
+    errorRef.current = error;
+    React.useEffect(() => { if (error && bulkPendingRef.current) bulkPendingRef.current(); }, [error]);
 
     // A background refresh can strand the pager past the last page.
     React.useEffect(() => {
@@ -377,8 +399,10 @@ export function ProblemsPage() {
             title: 'Acknowledge Problems',
             message: `Acknowledge ${ids.length} selected problem${ids.length === 1 ? '' : 's'}?`,
             okLabel: 'Acknowledge',
+            cancelRef: bulkPendingRef,
         });
-        if (comment == null) return;
+        bulkPendingRef.current = null;
+        if (comment == null || errorRef.current) return;
         try {
             const res = await bulkAcknowledgeProblems(ids, comment);
             const n = res && typeof res.acknowledged === 'number' ? res.acknowledged : ids.length;
@@ -407,8 +431,10 @@ export function ProblemsPage() {
                 + ' Each monitor will re-open its problem if the condition recurs.',
             okLabel: 'Resolve',
             danger: true,
+            cancelRef: bulkPendingRef,
         });
-        if (comment == null) return;
+        bulkPendingRef.current = null;
+        if (comment == null || errorRef.current) return;
         try {
             const res = await bulkResolveProblems(ids, comment);
             const n = res && typeof res.resolved === 'number' ? res.resolved : ids.length;
@@ -421,9 +447,9 @@ export function ProblemsPage() {
         }
     };
 
-    const rangeText = !data ? '' : (data.total === 0
+    const rangeText = !listed ? '' : (listed.total === 0
         ? '0 of 0'
-        : `${page * PAGE_SIZE + 1}–${page * PAGE_SIZE + data.items.length} of ${data.total}`);
+        : `${page * PAGE_SIZE + 1}–${page * PAGE_SIZE + listed.items.length} of ${listed.total}`);
 
     return (
         <div className="sn-problems">
@@ -437,12 +463,12 @@ export function ProblemsPage() {
                     monitors={monitorsApi.data} channels={channelsApi.data || NO_CHANNELS} />
                 <div className="flex items-center gap-2" style={{ marginBottom: 8 }}>
                     <span className="sn-hint">
-                        {selCount > 0
+                        {selCount > 0 && !error
                             ? `${selCount} selected`
                             : 'Click a row for details · Ctrl-click to select for bulk actions'}
                     </span>
                     <span style={{ flex: 1 }} />
-                    {canAcknowledge() && selCount > 0 ? (
+                    {canAcknowledge() && selCount > 0 && !error ? (
                         <>
                             <button className="btn btn-sm btn-primary" onClick={bulkAck}>
                                 Acknowledge {selCount} selected
@@ -460,23 +486,24 @@ export function ProblemsPage() {
                     <div className="panel mb-3"><div className="panel-body">
                         <span className="text-err">Could not load problems.</span>{' '}
                         <span className="text-text-dim">{error}</span>{' '}
-                        <button className="btn btn-sm" onClick={() => load(false)}>Retry</button>
+                        <button className="btn btn-sm" aria-label="Retry loading problems"
+                            onClick={() => load(false)}>Retry</button>
                     </div></div>
                 ) : null}
                 {!data && !error ? <div className="sn-empty">Loading problems…</div> : null}
-                <div style={{ display: data ? undefined : 'none' }}
+                <div style={{ display: listed ? undefined : 'none' }}
                     onClickCapture={onTableClickCapture}
                     onKeyDownCapture={onTableKeyDownCapture}>
                     {node}
                 </div>
-                {data ? (
+                {listed ? (
                     <div className="flex items-center gap-2" style={{ marginTop: 8 }}>
                         <button className="btn btn-sm"
                             disabled={loading || page === 0}
                             onClick={() => setPage(page - 1)}>‹ Prev</button>
                         <span className="sn-hint">{rangeText}</span>
                         <button className="btn btn-sm"
-                            disabled={loading || (page + 1) * PAGE_SIZE >= data.total}
+                            disabled={loading || (page + 1) * PAGE_SIZE >= listed.total}
                             onClick={() => setPage(page + 1)}>Next ›</button>
                     </div>
                 ) : null}
@@ -560,9 +587,8 @@ function ProblemDetailPane({ id, onBack, onChanged }) {
             if (background) {
                 if (!failStreakRef.current) toast(`Problem refresh failed: ${errText(e)}`, 'info');
                 failStreakRef.current = true;
-            } else {
-                setError(errText(e));
             }
+            setError(errText(e));
         }
     }, [id]);
 
@@ -573,6 +599,18 @@ function ProblemDetailPane({ id, onBack, onChanged }) {
     }, [load]);
 
     const ev = (detail && detail.event) || {};
+    /* Matched lines and the action buttons come only from a successful current
+       read. After a failed refresh the earlier detail stays on screen for its
+       other fields, but the access it was read under may be gone. */
+    const current = !!detail && !error;
+    /* An open Acknowledge or Resolve dialog is a question about the detail as it
+       was read. When a refresh fails the question is withdrawn, and a confirm that
+       still arrives is dropped, so nothing is sent for a problem the user may no
+       longer see. */
+    const pendingRef = React.useRef(null);
+    const currentRef = React.useRef(false);
+    currentRef.current = current;
+    React.useEffect(() => { if (!current && pendingRef.current) pendingRef.current(); }, [current]);
     const open = ev.status === 'PROBLEM';
     const changed = () => { load(false); if (onChanged) onChanged(); };
 
@@ -583,8 +621,10 @@ function ProblemDetailPane({ id, onBack, onChanged }) {
             title: 'Acknowledge Problem',
             message: `Acknowledge "${ev.message || `problem #${ev.id}`}"?`,
             okLabel: 'Acknowledge',
+            cancelRef: pendingRef,
         });
-        if (comment == null) return;
+        pendingRef.current = null;
+        if (comment == null || !currentRef.current) return;
         try {
             await acknowledgeProblem(ev.id, comment);
             toast('Problem acknowledged.', 'success');
@@ -600,8 +640,10 @@ function ProblemDetailPane({ id, onBack, onChanged }) {
             message: `Manually resolve "${ev.message || `problem #${ev.id}`}"? The monitor will re-open it if the condition recurs.`,
             okLabel: 'Resolve',
             danger: true,
+            cancelRef: pendingRef,
         });
-        if (comment == null) return;
+        pendingRef.current = null;
+        if (comment == null || !currentRef.current) return;
         try {
             await resolveProblem(ev.id, comment);
             toast('Problem resolved.', 'success');
@@ -651,6 +693,7 @@ function ProblemDetailPane({ id, onBack, onChanged }) {
             : null);
 
     const parsed = detail ? parseDetails(ev.detailsJson) : null;
+    const logDetails = current ? matchDetailsOf(ev, detail.monitorType) : null;
     const dispatches = (detail && detail.dispatches) || [];
     const typeMeta = detail && MONITOR_TYPE_META[detail.monitorType];
     const runbookUrl = (detail && detail.runbookUrl ? String(detail.runbookUrl).trim() : '') || null;
@@ -666,19 +709,20 @@ function ProblemDetailPane({ id, onBack, onChanged }) {
                     {detail ? (ev.message || `Problem #${ev.id}`) : `Problem #${id}`}
                 </h2>
                 <span style={{ flex: 1 }} />
-                {detail && canAcknowledge() && open && ev.acknowledgedBy == null ? (
+                {current && canAcknowledge() && open && ev.acknowledgedBy == null ? (
                     <button className="btn btn-sm btn-primary" onClick={doAck}>Acknowledge</button>
                 ) : null}
-                {detail && canAcknowledge() && open ? (
+                {current && canAcknowledge() && open ? (
                     <button className="btn btn-sm btn-danger" onClick={doResolve}>Resolve</button>
                 ) : null}
             </div>
 
-            {error && !detail ? (
+            {error ? (
                 <div className="panel mb-3"><div className="panel-body">
                     <span className="text-err">Could not load problem.</span>{' '}
                     <span className="text-text-dim">{error}</span>{' '}
-                    <button className="btn btn-sm" onClick={() => load(false)}>Retry</button>
+                    <button className="btn btn-sm" aria-label="Retry loading the problem detail"
+                        onClick={() => load(false)}>Retry</button>
                 </div></div>
             ) : null}
             {!detail && !error ? <div className="sn-empty">Loading problem…</div> : null}
@@ -721,7 +765,7 @@ function ProblemDetailPane({ id, onBack, onChanged }) {
                                         </DetailRow>
                                     ) : null}
                                     <DetailRow label="Channel">
-                                        {detail.channelName || ev.channelId || '—'}
+                                        {detail.channelName || (isLogAlert(ev) ? LOG_LABEL : ev.channelId) || '—'}
                                         {ev.channelId ? <span className="text-text-faint mono"> ({ev.channelId})</span> : null}
                                     </DetailRow>
                                     {ev.metadataId != null ? (
@@ -756,6 +800,8 @@ function ProblemDetailPane({ id, onBack, onChanged }) {
                         </div>
                     </div>
 
+                    {/* A Log problem has no channel and no throughput. */}
+                    {isLogAlert(ev) ? null : (
                     <ChannelActivityPanel
                         title={`Channel activity${detail.channelName ? ` — ${detail.channelName}` : ''}`}
                         channelId={ev.channelId}
@@ -764,11 +810,16 @@ function ProblemDetailPane({ id, onBack, onChanged }) {
                         markers={activityMarkers}
                         hint={activityHint}
                         unavailable={activityUnavailable} />
+                    )}
 
                     <div className="panel mb-3">
-                        <div className="panel-header">Last Value</div>
+                        <div className="panel-header">{logDetails || (isLogAlert(ev) && !current) ? 'Matches' : 'Last Value'}</div>
                         <div className="panel-body">
-                            {parsed ? (
+                            {logDetails ? (
+                                <MatchesPanel details={logDetails} />
+                            ) : isLogAlert(ev) && !current ? (
+                                <div className="sn-hint">Matched lines are not shown because the problem could not be refreshed.</div>
+                            ) : parsed ? (
                                 <table className="dt">
                                     <tbody>
                                         {Object.entries(parsed).map(([k, v]) => (
@@ -800,19 +851,22 @@ function ProblemDetailPane({ id, onBack, onChanged }) {
                                         <tr><th>Time</th><th>Action</th><th>Result</th><th>Error</th></tr>
                                     </thead>
                                     <tbody>
-                                        {dispatches.map((d, i) => (
-                                            <tr key={d.id != null ? d.id : i}>
-                                                <td title={fmtAgo(d.dispatchTime)}>{fmtTime(d.dispatchTime)}</td>
-                                                <td className="mono">{d.actionId != null ? `#${d.actionId}` : '—'}</td>
-                                                <td>
-                                                    <span className="status-cell">
-                                                        <span className={`pip ${d.success ? 'ok' : 'err'}`} />
-                                                        {d.success ? 'Sent' : 'Failed'}
-                                                    </span>
-                                                </td>
-                                                <td>{d.errorMessage || ''}</td>
-                                            </tr>
-                                        ))}
+                                        {dispatches.map((d, i) => {
+                                            const out = dispatchOutcome(d);
+                                            return (
+                                                <tr key={d.id != null ? d.id : i}>
+                                                    <td title={fmtAgo(d.dispatchTime)}>{fmtTime(d.dispatchTime)}</td>
+                                                    <td className="mono">{d.actionId != null ? `#${d.actionId}` : '—'}</td>
+                                                    <td>
+                                                        <span className="status-cell">
+                                                            <span className={`pip${out.sent ? ' ok' : out.failed ? ' err' : ''}`} />
+                                                            {out.result}
+                                                        </span>
+                                                    </td>
+                                                    <td>{out.detail}</td>
+                                                </tr>
+                                            );
+                                        })}
                                     </tbody>
                                 </table>
                             )}
