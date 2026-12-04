@@ -61,8 +61,10 @@ class LogFlushDrainTest {
      * The review's case: the flush at X.950 takes its time, a line logged at
      * X+1.1 is matched while it reads the monitors, and it drains at X+1.5.
      * The row, without per-second counts after more seconds than it keeps,
-     * counts that line at its own second, X-1, and the window starting at
-     * X+1, which holds the line by its own time, was judged complete.
+     * counted its lines at its own second, X-1, and the window starting at
+     * X+1, which holds that line by its own time, was judged complete. Its
+     * lines now count only in a window holding its whole span, which no
+     * 10-second window does.
      */
     @Test
     void aRowWithoutPerSecondCountsHoldsTheWindowsUpToItsDrainIncomplete() throws Exception {
@@ -105,7 +107,7 @@ class LogFlushDrainTest {
         long length = 10;
         Instant now = x.plusSeconds(31);
         long holdingTheLine = x.getEpochSecond() + 1 + length;
-        assertEquals(0, LogWindowJudge.count(rows, length, holdingTheLine, now, 60), "the line counts at X-1");
+        assertEquals(0, LogWindowJudge.count(rows, length, holdingTheLine, now, 60), "no credit from the row");
         assertFalse(LogWindowJudge.complete(rows, length, holdingTheLine, now, 60),
                 "[X+1, X+11) holds the line matched at X+1.1");
         assertTrue(LogWindowJudge.complete(rows, length, holdingTheLine + 1, now, 60),

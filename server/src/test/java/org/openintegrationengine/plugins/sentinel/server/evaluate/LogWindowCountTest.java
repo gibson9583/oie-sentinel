@@ -51,27 +51,37 @@ class LogWindowCountTest {
     }
 
     /**
-     * A row without per-second counts counts at its own second, and every
-     * window that could hold one of its lines, from its node's previous row
-     * to its flush, is incomplete. Its time is at least a second before its
-     * flush, and lines are counted until the flush, so a line can be up to a
-     * second newer than the row.
+     * A row without per-second counts says only that its lines are in its
+     * span: from its node's previous row's second through a second after its
+     * own time. A window holding the whole span counts all of them and stays
+     * complete; one overlapping it without holding it counts none and is
+     * incomplete.
      */
     @Test
-    void aRowWithoutPerSecondCountsCountsAtItsOwnSecondAndTaintsItsInterval() {
-        List<MatchSample> rows = List.of(
-                row(T.minusSeconds(30), 0, null),
-                row(T.plusSeconds(10), 2, null),
-                row(T.plusSeconds(20), 0, null),
-                row(T.plusSeconds(40), 0, null));
-        LogWindowCount.Windows windows = LogWindowCount.judge(rows, 25, 1_011, 1_037, Long.MIN_VALUE,
-                T.plusSeconds(41), A);
-        assertEquals(2, windows.count(1_011), "[986, 1011) holds second 1010");
-        assertEquals(2, windows.count(1_035), "[1010, 1035) still holds it");
-        assertEquals(0, windows.count(1_036), "[1011, 1036) doesn't");
-        assertFalse(windows.complete(1_035), "its lines may be anywhere from 970 to 1011");
-        assertFalse(windows.complete(1_036), "the review's case: [1011, 1036) can hold a line logged at 1011.0");
-        assertTrue(windows.complete(1_037), "[1012, 1037) starts after its flush");
+    void aRowWithoutPerSecondCountsCountsOnlyInWindowsHoldingItsWholeSpan() {
+        List<MatchSample> rows = rowsAround(row(T.plusSeconds(10), 2, null)); // span [970, 1011]
+        LogWindowCount.Windows minute = LogWindowCount.judge(rows, 60, 1_011, 1_072, Long.MIN_VALUE,
+                T.plusSeconds(81), A);
+        assertEquals(0, minute.count(1_011), "[951, 1011) misses second 1011");
+        assertFalse(minute.complete(1_011));
+        for (long end : new long[] {1_012, 1_030}) {
+            assertEquals(2, minute.count(end), "[" + (end - 60) + ", " + end + ") holds the span");
+            assertTrue(minute.complete(end), "[" + (end - 60) + ", " + end + ") holds the span");
+        }
+        assertEquals(0, minute.count(1_031), "[971, 1031) misses second 970");
+        assertFalse(minute.complete(1_031));
+        assertEquals(0, minute.count(1_071));
+        assertFalse(minute.complete(1_071), "[1011, 1071) still overlaps it");
+        assertTrue(minute.complete(1_072), "[1012, 1072) is past it");
+
+        // The review's case: a window shorter than the span never counts its lines.
+        LogWindowCount.Windows short25 = LogWindowCount.judge(rows, 25, 1_011, 1_037, Long.MIN_VALUE,
+                T.plusSeconds(81), A);
+        for (long end = 1_011; end <= 1_036; end++) {
+            assertEquals(0, short25.count(end), "window ending " + end);
+            assertFalse(short25.complete(end), "window ending " + end);
+        }
+        assertTrue(short25.complete(1_037), "[1012, 1037) is past it");
     }
 
     /**
@@ -79,19 +89,14 @@ class LogWindowCountTest {
      * per-second counts its lines can be as new as that.
      */
     @Test
-    void aBackloggedRowWithoutPerSecondCountsTaintsUpToWhenItWasWritten() {
+    void aBackloggedRowWithoutPerSecondCountsSpansUpToWhenItWasWritten() {
         String written = "{\"written\":" + T.plusMillis(15_200).toEpochMilli() + "}";
-        List<MatchSample> rows = List.of(
-                row(T.minusSeconds(30), 0, null),
-                row(T.plusMillis(10_400), 2, written),
-                row(T.plusSeconds(20), 0, null),
-                row(T.plusSeconds(40), 0, null),
-                row(T.plusSeconds(60), 0, null));
-        LogWindowCount.Windows windows = LogWindowCount.judge(rows, 25, 1_011, 1_045, Long.MIN_VALUE,
-                T.plusSeconds(61), A);
-        assertEquals(2, windows.count(1_011), "counted at the row's own second, 1010");
-        assertFalse(windows.complete(1_040), "[1015, 1040) holds the second it was written");
-        assertTrue(windows.complete(1_041), "[1016, 1041) starts after it");
+        LogWindowCount.Windows windows = LogWindowCount.judge(rowsAround(row(T.plusMillis(10_400), 2, written)), 60,
+                1_011, 1_045, Long.MIN_VALUE, T.plusSeconds(81), A);
+        assertEquals(0, windows.count(1_015), "[955, 1015) misses second 1015");
+        assertFalse(windows.complete(1_015));
+        assertEquals(2, windows.count(1_016), "[956, 1016) holds [970, 1015]");
+        assertTrue(windows.complete(1_016));
     }
 
     /**
@@ -99,18 +104,44 @@ class LogWindowCountTest {
      * {@code until}, and its lines can be as new as that.
      */
     @Test
-    void aRowWithoutPerSecondCountsTaintsUpToWhenItsFlushDrained() {
+    void aRowWithoutPerSecondCountsSpansUpToWhenItsFlushDrained() {
         String until = "{\"until\":" + T.plusMillis(12_500).toEpochMilli() + "}";
-        List<MatchSample> rows = List.of(
-                row(T.minusSeconds(30), 0, null),
-                row(T.plusMillis(9_950), 2, until),
-                row(T.plusSeconds(20), 0, null),
-                row(T.plusSeconds(40), 0, null));
-        LogWindowCount.Windows windows = LogWindowCount.judge(rows, 25, 1_011, 1_038, Long.MIN_VALUE,
-                T.plusSeconds(41), A);
-        assertEquals(2, windows.count(1_011), "counted at the row's own second, 1009");
-        assertFalse(windows.complete(1_037), "[1012, 1037) holds the second it drained");
-        assertTrue(windows.complete(1_038), "[1013, 1038) starts after it");
+        LogWindowCount.Windows windows = LogWindowCount.judge(rowsAround(row(T.plusMillis(9_950), 2, until)), 60,
+                1_011, 1_045, Long.MIN_VALUE, T.plusSeconds(81), A);
+        assertEquals(0, windows.count(1_012), "[952, 1012) misses second 1012");
+        assertFalse(windows.complete(1_012));
+        assertEquals(2, windows.count(1_013), "[953, 1013) holds [970, 1012]");
+        assertTrue(windows.complete(1_013));
+    }
+
+    /**
+     * Without its node's previous row read, or with that row before the save,
+     * a row without per-second counts can't be shown inside any window: no
+     * window counts its lines, and every window up to its span's end is
+     * incomplete.
+     */
+    @Test
+    void aRowWithoutPerSecondCountsWhoseSpanStartIsUnknownCountsNowhere() {
+        List<MatchSample> first = List.of(row(T.plusSeconds(10), 2, null), row(T.plusSeconds(20), 0, null),
+                row(T.plusSeconds(40), 0, null), row(T.plusSeconds(70), 0, null), row(T.plusSeconds(80), 0, null));
+        LogWindowCount.Windows unread = LogWindowCount.judge(first, 60, 1_011, 1_072, Long.MIN_VALUE,
+                T.plusSeconds(81), A);
+        LogWindowCount.Windows unsaved = LogWindowCount.judge(rowsAround(row(T.plusSeconds(10), 2, null)), 60,
+                1_011, 1_072, 980, T.plusSeconds(81), A);
+        for (LogWindowCount.Windows windows : List.of(unread, unsaved)) {
+            for (long end = 1_011; end <= 1_071; end++) {
+                assertEquals(0, windows.count(end), "window ending " + end);
+                assertFalse(windows.complete(end), "window ending " + end);
+            }
+            assertTrue(windows.complete(1_072), "[1012, 1072) is past it");
+        }
+    }
+
+    /** Rows every 30 to 40 seconds from 900 to 1080, with this one between those at 970 and 1020. */
+    private static List<MatchSample> rowsAround(MatchSample middle) {
+        return List.of(row(T.minusSeconds(100), 0, null), row(T.minusSeconds(70), 0, null),
+                row(T.minusSeconds(30), 0, null), middle, row(T.plusSeconds(20), 0, null),
+                row(T.plusSeconds(50), 0, null), row(T.plusSeconds(80), 0, null));
     }
 
     /**
@@ -327,7 +358,7 @@ class LogWindowCountTest {
             for (long end = firstEnd; end <= lastEnd; end++) {
                 String context = "case " + n + ", window ending " + end + ", rows " + rows;
                 assertEquals(plainCount(rows, end - length, end, first), judged.count(end), context);
-                assertEquals(plainComplete(rows, end - length, end, now), judged.complete(end), context);
+                assertEquals(plainComplete(rows, end - length, end, first, now), judged.complete(end), context);
                 // Every window of a piece has the count and completeness of the piece's last.
                 while (pieceEnds.get(piece) < end) {
                     piece++;
@@ -353,29 +384,67 @@ class LogWindowCountTest {
                         count += second.getValue();
                     }
                 }
-            } else {
-                // Its lines count at its own second.
-                long second = row.sampleTime().getEpochSecond();
-                if (second >= start && second < end && second >= first) {
-                    count += row.matchCount();
-                }
+            } else if (holdsItsSpan(rows, i, start, end, first)) {
+                count += row.matchCount();
             }
         }
         return count;
     }
 
     /**
-     * Complete when every node has a row at or up to the allowance before the
-     * start, no two consecutive rows further apart than the allowance across
-     * the window, a newest row at or after the end and within the allowance
-     * of now; no incomplete row could have lost a line inside (from its
-     * node's previous row to its {@code until}, or for a row without one, to
-     * its node's next row, never before its own time); and no row without
-     * per-second counts could have a line inside (from its node's previous
-     * row to a second after its own time; these rows don't say when they
-     * were written).
+     * Whether the window {@code [start, end)} holds the whole span of the
+     * row without per-second counts at {@code i}: from its node's previous
+     * row's second, which must be known and not before the save's second,
+     * through the second of the latest of a second after its own time, its
+     * {@code until} and its {@code written}.
      */
-    private static boolean plainComplete(List<MatchSample> rows, long start, long end, Instant now) {
+    private static boolean holdsItsSpan(List<MatchSample> rows, int i, long start, long end, long first) {
+        MatchSample before = neighbour(rows, i, -1);
+        if (before == null) {
+            return false;
+        }
+        long from = before.sampleTime().getEpochSecond();
+        return from >= first && from >= start && spanEnd(rows.get(i)) <= end - 1;
+    }
+
+    /** The last second a row without per-second counts can hold a line in. */
+    private static long spanEnd(MatchSample row) {
+        long latest = Math.max(row.sampleTime().toEpochMilli() + 1_000, writtenAt(row));
+        String stored = row.secondCounts();
+        if (stored != null && stored.contains("\"until\"")) {
+            latest = Math.max(latest, storedField(stored, "until"));
+        }
+        return Math.floorDiv(latest, 1000L);
+    }
+
+    /** When a row was written: its {@code written} when it keeps one and that is later, else its time. */
+    private static long writtenAt(MatchSample row) {
+        long at = row.sampleTime().toEpochMilli();
+        String stored = row.secondCounts();
+        return stored != null && stored.contains("\"written\"") ? Math.max(at, storedField(stored, "written")) : at;
+    }
+
+    private static long storedField(String stored, String key) {
+        try {
+            return Json.mapper().readTree(stored).get(key).asLong();
+        } catch (Exception unreadable) {
+            throw new AssertionError(stored, unreadable);
+        }
+    }
+
+    /**
+     * Complete when every node has a row at or up to the allowance before the
+     * start, no two consecutive rows written further apart than the allowance
+     * across the window, a newest row at or after the end and written within
+     * the allowance of now; no incomplete row could have lost a line inside (from its
+     * node's previous row to its {@code until}, or for a row without one, to
+     * its node's next row, never before its own time); and every row without
+     * per-second counts whose span (see {@link #holdsItsSpan}) overlaps the
+     * window is held whole by it, a row whose span start isn't known
+     * overlapping every window from the start of the rows read up to its
+     * span's end.
+     */
+    private static boolean plainComplete(List<MatchSample> rows, long start, long end, long first, Instant now) {
         if (rows.isEmpty()) {
             return false;
         }
@@ -394,20 +463,19 @@ class LogWindowCountTest {
                 anchored = true;
             }
             if (before != null && at.isAfter(s) && before.sampleTime().isBefore(e)
-                    && at.isAfter(before.sampleTime().plusSeconds(A))) {
-                return false;
+                    && writtenAt(row) - writtenAt(before) > A * 1000) {
+                return false; // the node wrote nothing for longer than the allowance
             }
             if (!row.complete() && !lostUntil(row, after).isBefore(s)
                     && (before == null || before.sampleTime().isBefore(e))) {
                 return false;
             }
-            if (storedSeconds(row) == null && row.matchCount() > 0
-                    && Math.floorDiv(row.sampleTime().toEpochMilli() + 1_000, 1000L) >= start
-                    && (before == null || before.sampleTime().isBefore(e))) {
-                return false; // its lines could be anywhere from its node's previous row to a second after it
+            if (storedSeconds(row) == null && row.matchCount() > 0 && spanEnd(row) >= start
+                    && (before == null || before.sampleTime().isBefore(e)) && !holdsItsSpan(rows, i, start, end, first)) {
+                return false; // its lines could be in the window, but not all of them
             }
             if (after == null) {
-                if (!anchored || at.isBefore(e) || at.isBefore(now.minusSeconds(A))) {
+                if (!anchored || at.isBefore(e) || writtenAt(row) < now.minusSeconds(A).toEpochMilli()) {
                     return false;
                 }
             }
@@ -485,10 +553,16 @@ class LogWindowCountTest {
                     seconds = json.append('}').toString();
                 }
                 boolean complete = random.nextInt(10) != 0;
-                if (!complete && random.nextInt(4) != 0) {
+                if (count > 0 && seconds == null) {
+                    // A row without per-second counts says when its flush drained, as the flush job writes it.
+                    seconds = withKey(null, "until", at + random.nextInt(3_000));
+                } else if (!complete && random.nextInt(4) != 0) {
                     // Most incomplete rows say when their loss was taken: a few seconds after the row's time.
-                    String until = "\"until\":" + (at + random.nextInt(8_000));
-                    seconds = seconds == null ? "{" + until + "}" : seconds.replaceFirst("}$", "," + until + "}");
+                    seconds = withKey(seconds, "until", at + random.nextInt(8_000));
+                }
+                if (random.nextInt(6) == 0) {
+                    // A row a backlog held back says when it was written, more than the margin after its time.
+                    seconds = withKey(seconds, "written", at + 1_001 + random.nextInt(20_000));
                 }
                 rows.add(new MatchSample(null, "node-" + node, 1, null, Instant.ofEpochMilli(at), count, null,
                         complete, seconds));
@@ -497,6 +571,12 @@ class LogWindowCountTest {
             }
         }
         return rows;
+    }
+
+    /** The stored JSON with one more key. */
+    private static String withKey(String json, String key, long value) {
+        String field = "\"" + key + "\":" + value;
+        return json == null ? "{" + field + "}" : json.replaceFirst("}$", "," + field + "}");
     }
 
     private static MatchSample row(Instant time, long count, String seconds) {

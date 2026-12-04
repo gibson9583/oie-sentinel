@@ -316,28 +316,67 @@ class LogEventsEvaluatorTest {
     }
 
     /**
-     * The review's case: a row whose lines' seconds weren't kept counted only
-     * in a window holding its whole interval, so with a window shorter than
-     * that interval its lines counted nowhere. They now count at the row's own
-     * second, late, and the windows that could hold them are incomplete.
+     * The maintainer's case: a row whose lines' seconds weren't kept counted
+     * its whole total at its own second, so after a long outage "at least N"
+     * fired on lines that can't have been in the window. Its lines now count
+     * only in a window holding its whole span, from its node's previous row's
+     * second through a second after its own time, and a window holding part of
+     * that span is incomplete. A window shorter than the span never counts
+     * them.
      */
     @Test
-    void aRowWithoutPerSecondCountsCountsAtItsOwnSecondAndLeavesItsIntervalIncomplete() throws Exception {
+    void aRowWithoutPerSecondCountsCountsOnlyInAWindowHoldingItsWholeSpan() throws Exception {
         Monitor monitor = database.logMonitor("errors", "{\"threshold\": 5}");
-        // Rows as written before schema v15, or after more seconds than a row keeps. The second row's interval
+        // Rows as written before schema v15, or after more seconds than a row keeps. The second row's span
         // starts before the window.
         rows(monitor, legacy("node-a", START.minusSeconds(20), 0), legacy("node-a", START.plusSeconds(10), 3),
                 legacy("node-a", START.plusSeconds(40), 2), legacy("node-a", NOW.minusSeconds(10), 0));
 
         EvaluationOutcome outcome = LogEventsEvaluator.evaluate(monitor, NOW);
-        assertEquals(5, value(outcome).get("count").asLong(), "both rows count, at their own seconds");
-        assertEquals(EvaluationOutcome.Result.BREACH, outcome.getResult(), "at least 5 fires, late if need be");
+        assertEquals(2, value(outcome).get("count").asLong(), "only the row whose span is inside the window");
+        assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA, outcome.getResult(),
+                "under 5, and the other row's span is partly outside the window");
+
+        Monitor wide = database.logMonitor("wide", "{\"threshold\": 5, \"windowSeconds\": 400}");
+        rows(wide, legacy("node-a", START.minusSeconds(20), 0), legacy("node-a", START.plusSeconds(10), 3),
+                legacy("node-a", START.plusSeconds(40), 2), legacy("node-a", NOW.minusSeconds(10), 0));
+        EvaluationOutcome both = LogEventsEvaluator.evaluate(wide, NOW);
+        assertEquals(5, value(both).get("count").asLong(), "a 400-second window holds both spans");
+        assertEquals(EvaluationOutcome.Result.BREACH, both.getResult());
 
         Monitor quiet = database.logMonitor("quiet", "{\"threshold\": 6}");
         rows(quiet, legacy("node-a", START.minusSeconds(20), 0), legacy("node-a", START.plusSeconds(10), 3),
                 legacy("node-a", NOW.minusSeconds(10), 0));
         assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA, LogEventsEvaluator.evaluate(quiet, NOW).getResult(),
                 "under 6, but a window that could hold its lines can't say so");
+    }
+
+    /**
+     * The review's case: the matched lines listed those of a row without
+     * per-second counts whose span the deciding window doesn't hold, lines
+     * the window doesn't count. A row's lines are listed only when the window
+     * counts them.
+     */
+    @Test
+    void theMatchesListOnlyRowsTheDecidingWindowCounts() throws Exception {
+        Instant counted = START.plusSeconds(100);
+        MatchSample withoutSeconds = new MatchSample(null, "node-a", 0, null, START.plusSeconds(10), 3,
+                matches("node-a", START.plusSeconds(5), START.plusSeconds(6), START.plusSeconds(7)), true, null);
+        MatchSample bySecond = row("node-a", counted, 2,
+                matches("node-a", counted.minusMillis(600), counted.minusMillis(300)));
+        for (long window : new long[] {300, 400}) {
+            Monitor monitor = database.logMonitor("errors in " + window + " s",
+                    "{\"threshold\": 2, \"windowSeconds\": " + window + ", \"includeMatches\": true}");
+            rows(monitor, legacy("node-a", START.minusSeconds(20), 0), withoutSeconds, bySecond,
+                    legacy("node-a", NOW.minusSeconds(10), 0));
+            JsonNode value = value(LogEventsEvaluator.evaluate(monitor, NOW));
+            List<String> times = new ArrayList<>();
+            value.get("matches").forEach(line -> times.add(line.get("time").asText()));
+            // 300 seconds miss the start of the first row's span; 400 hold all of it.
+            long expected = window == 300 ? 2 : 5;
+            assertEquals(expected, value.get("count").asLong(), window + " s");
+            assertEquals(expected, times.size(), window + " s: one listed line for each counted line: " + times);
+        }
     }
 
     @Test

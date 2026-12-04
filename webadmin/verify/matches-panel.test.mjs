@@ -61,6 +61,11 @@ test('after a late check, the Matches panel names the part judged and the lines 
     assert.doesNotMatch(shown, /in the last/, 'the part judged is not the last 300 seconds');
     assert.match(shown, /Since the previous check/);
     assert.match(shown, /every 300 seconds in it checked/);
+    assert.doesNotMatch(shown, /kept only its total/, 'every line here has its own second');
+    // A count row written after an outage kept only its total: its lines are in the number, at unknown times.
+    const untimed = textOf(problems.MatchesPanel({ details: { ...late, spanCount: 3705, spanCountWithoutSeconds: 3700 } }));
+    assert.match(untimed, /3,?705/);
+    assert.match(untimed, /3,?700 of them from a count row that kept only its total, so when they were logged isn't known/);
     assert.doesNotMatch(textOf(problems.MatchesPanel({ details })), /Since the previous check/,
         'an on-time check has no such row');
 });

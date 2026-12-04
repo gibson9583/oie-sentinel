@@ -131,22 +131,26 @@ checked goes in a later row, and no window ends after it.
 Each count row also keeps how many lines matched in each second, so a window's edges are exact to
 the second: a line logged before the window starts doesn't count, even when its count row was
 written late. If the engine database can't be written for so long that one row's lines fall in
-more than 3,600 different seconds, that row keeps only its line count. Its lines then all count in
-one second, the one the row's counting had reached when it was written, so an "at least" monitor
-can still fire, late. Every window that overlaps the time from the node's previous row to the moment
-this row's counts were taken, or through the second after the one its lines count in if that is
-later, is incomplete.
+more than 3,600 different seconds, that row keeps only its line count. Its lines can then be
+anywhere from the node's previous row to the moment this row's counts were taken, or to the end of
+the second after the one the row's counting had reached, if that is later. A window that holds all
+of that time counts all of the row's lines. A window that holds only part of it counts none of them
+and is incomplete. If the node wrote no earlier row since the monitor was last saved, no window
+counts the row's lines, and every window that holds any time up to the moment its counts were taken
+is incomplete.
 
 Each count row is written up to one collector interval after its lines were logged, so the newest
 counted second can be up to one collector interval before the evaluation, and a line logged just
 before an evaluation is counted at a later one. Each evaluation checks every 10-minute window that
 ends after the last one it checked, up to the newest counted second, one ending at each second.
 That is one window for each second counted since the previous evaluation, however long ago that
-was, so every counted line is in a window that is checked, and no window is checked twice. "At least 5" is true
+was, so every line counted at its own second is in a window that is checked, and no window is checked twice. "At least 5" is true
 if any of them had 5 lines, and "at most 0" is true if any of them had none and was counted in
 full. The Matches panel shows which 10 minutes decided it and how many lines were counted since
-the previous check, and the alert message reads like "5 matching log lines in 600s, within the last
-629s (at least 5)". Catching up after a long pause reaches back no further than the raw-sample
+the previous check. A count row that kept only its line count adds all of its lines to that number
+at the check that first covers the second the row's counting had reached, and the panel says how
+many of the lines came from such a row, since when they were logged isn't known. The alert message
+reads like "5 matching log lines in 600s, within the last 629s (at least 5)". Catching up after a long pause reaches back no further than the raw-sample
 retention.
 
 When nothing new has been counted since the previous evaluation, as when evaluations run more often

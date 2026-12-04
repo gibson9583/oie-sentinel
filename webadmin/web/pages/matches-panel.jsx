@@ -123,6 +123,9 @@ export function MatchesPanel({ details, notification }) {
                             {fmtNum(d.spanCount)}
                             <span className="text-text-dim">
                                 {` from ${fmtTime(d.spanStart)} to ${fmtTime(d.judgedThrough)}, every ${fmtNum(d.windowSeconds)} seconds in it checked`}
+                                {d.spanCountWithoutSeconds > 0
+                                    ? `; ${fmtNum(d.spanCountWithoutSeconds)} of them from a count row that kept only its total, so when they were logged isn't known`
+                                    : ''}
                             </span>
                         </Row>
                     ) : null}

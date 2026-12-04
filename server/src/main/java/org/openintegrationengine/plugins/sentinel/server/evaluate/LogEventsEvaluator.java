@@ -11,6 +11,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.PrimitiveIterator;
+import java.util.function.Predicate;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,7 +50,9 @@ import org.openintegrationengine.plugins.sentinel.shared.model.TriggerState;
  *
  * <p>One verdict comes from all the windows judged (see {@link #decide}).
  * Only lines whose own second is in a window count in it, including lines in
- * a row written late. A window is <b>complete</b> when {@link
+ * a row written late. A row that kept only its line count counts in a window
+ * only when the window holds all the time its lines can be in (see {@link
+ * LogWindowCount}). A window is <b>complete</b> when {@link
  * LogWindowCount} says so. A count is positive evidence however incomplete
  * the rows: "at least N" breaches on it, and "at most N" is false once every
  * window's count exceeds N. Declaring "at least N" false (which clears a
@@ -71,10 +74,17 @@ import org.openintegrationengine.plugins.sentinel.shared.model.TriggerState;
  * "windowStart", "windowEnd", "judgedThrough", "windows", "spanStart",
  * "spanCount", "savedAt", "perNode": {nodeId: count}, "verdict"}}: the
  * deciding window, its count and per-node counts; the end judged through,
- * how many windows were judged, and every line in the seconds newly covered
- * since {@code spanStart}. Plus {@code "lastBreach"} on a breach and {@code
- * "matches"} (the deciding window's newest {@link LogMatchCounter#MAX_SAMPLES}
- * lines, oldest first) when the monitor includes them.</p>
+ * how many windows were judged, and {@code spanCount}, the lines newly
+ * covered since {@code spanStart}: every line whose own second is newly
+ * covered, and all the lines of every row without per-second counts whose
+ * own second (where its counting had reached) is newly covered. Each such
+ * row is in one evaluation's {@code spanCount}, since evaluations cover
+ * seconds that don't overlap. When some of the lines are such a row's, {@code
+ * "spanCountWithoutSeconds"} says how many: their own seconds aren't known,
+ * and they can be from before {@code spanStart}. Plus {@code "lastBreach"} on
+ * a breach and {@code "matches"} (the deciding window's newest {@link
+ * LogMatchCounter#MAX_SAMPLES} lines, oldest first, from the rows the window
+ * counts) when the monitor includes them.</p>
  */
 public final class LogEventsEvaluator {
 
@@ -183,7 +193,11 @@ public final class LogEventsEvaluator {
         value.put("judgedThrough", Instant.ofEpochSecond(covered).toString());
         value.put("windows", judged);
         value.put("spanStart", Instant.ofEpochSecond(last).toString());
-        value.put("spanCount", windows.linesBetween(last, covered));
+        value.put("spanCount", windows.linesNewlyCovered(last, covered));
+        long withoutSeconds = windows.linesWithoutSeconds(last, covered);
+        if (withoutSeconds > 0) {
+            value.put("spanCountWithoutSeconds", withoutSeconds);
+        }
         if (saved != null) {
             value.put("savedAt", saved.toString()); // the definition this judged; see LogMonitorEvaluation
         }
@@ -196,7 +210,9 @@ public final class LogEventsEvaluator {
         if (config.includeMatches()) {
             value.set("matches", recentMatches(monitor.getId(), byNode, windowStart, windowEnd,
                     countedFrom(monitor, windowStart.minusSeconds(allowance)),
-                    windows.rowsHoldingTheWindowEndBy(decidingEnd), now));
+                    windows.rowsHoldingTheWindowEndBy(decidingEnd), now,
+                    sample -> windows.countsRow(sample.nodeId(), sample.sampleTime(), sample.matchCount(),
+                            decidingEnd)));
         }
         String valueJson = Json.write(value);
 
@@ -359,10 +375,14 @@ public final class LogEventsEvaluator {
      * The newest lines in the window across all nodes, oldest first. Each
      * node's newest rows with lines hold its newest lines, so reading that
      * many rows per node with matches is enough. A line outside the window,
-     * from a row that straddles its start or its end, is left out.
+     * from a row that straddles its start or its end, is left out, and so
+     * are the lines of a row the window doesn't count (a row without
+     * per-second counts whose span the window doesn't hold).
+     *
+     * @param counted whether the window counts a row's lines
      */
     private static ArrayNode recentMatches(int monitorId, Map<String, Long> perNode, Instant start, Instant end,
-            Instant from, Map<String, Instant> toByNode, Instant now) {
+            Instant from, Map<String, Instant> toByNode, Instant now, Predicate<MatchSample> counted) {
         List<JsonNode> lines = new ArrayList<>();
         for (Map.Entry<String, Long> node : perNode.entrySet()) {
             if (node.getValue() <= 0) {
@@ -372,6 +392,9 @@ public final class LogEventsEvaluator {
             Instant to = toByNode.getOrDefault(node.getKey(), now);
             for (MatchSample sample : MatchSampleRepository.listRecentSamples(
                     monitorId, node.getKey(), from, to, LogMatchCounter.MAX_SAMPLES)) {
+                if (!counted.test(sample)) {
+                    continue;
+                }
                 try {
                     JsonNode stored = Json.mapper().readTree(sample.samplesJson());
                     if (stored != null && stored.isArray()) {

@@ -106,7 +106,9 @@ final class LogWindowLedger {
      * Written lines counted in {@code [from, to)} (epoch seconds), visible
      * now, under the definition saved at {@code saved}: rows from the save
      * on, seconds from the save's second on. A line counts at its counted
-     * second, or, in a row without per-second counts, at the row's own second.
+     * second. The lines of a row without per-second counts count only when
+     * the range holds the row's whole span (see {@link #spans}); each of
+     * them must then have been counted inside that span.
      */
     long written(long from, long to, long saved, long now) {
         long since = Math.max(from * 1000, Math.floorDiv(saved, 1000L) * 1000);
@@ -116,18 +118,104 @@ final class LogWindowLedger {
                 continue;
             }
             Row row = rows.get((int) line[1]);
-            long at = countedAt(line, row);
-            if (at >= since && at < to * 1000 && row.visibleAt() <= now
+            if (!row.legacy() && line[2] >= since && line[2] < to * 1000 && row.visibleAt() <= now
                     && row.sample().sampleTime().toEpochMilli() >= saved) {
                 written++;
+            }
+        }
+        for (Map.Entry<Integer, long[]> span : spans(saved, now).entrySet()) {
+            long[] seconds = span.getValue();
+            if (seconds[0] >= from && seconds[1] < to) {
+                for (int line : rows.get(span.getKey()).lines()) {
+                    long at = lines.get(line)[2];
+                    if (at < seconds[0] * 1000 || at >= (seconds[1] + 1) * 1000) {
+                        throw new AssertionError("a line counted at " + at + " is outside the span " + seconds[0]
+                                + ".." + seconds[1] + " of the row that holds it");
+                    }
+                }
+                written += rows.get(span.getKey()).lines().size();
             }
         }
         return written;
     }
 
-    /** Where a written line counts: its counted time, or the second of its row when the row kept no seconds. */
-    static long countedAt(long[] line, Row row) {
-        return row.legacy() ? Math.floorDiv(row.sample().sampleTime().toEpochMilli(), 1000L) * 1000 : line[2];
+    /**
+     * Written lines newly covered in {@code [from, to)} (epoch seconds),
+     * visible now, under the definition saved at {@code saved}: each line by
+     * its counted second, and all the lines of a row without per-second
+     * counts whose own second is in the range.
+     *
+     * @return all of them, and how many of those are in rows without per-second counts
+     */
+    long[] newlyCovered(long from, long to, long saved, long now) {
+        long since = Math.max(from * 1000, Math.floorDiv(saved, 1000L) * 1000);
+        long[] covered = new long[2];
+        for (long[] line : lines) {
+            if (line[1] < 0) {
+                continue;
+            }
+            Row row = rows.get((int) line[1]);
+            long rowTime = row.sample().sampleTime().toEpochMilli();
+            if (row.visibleAt() > now || rowTime < saved) {
+                continue;
+            }
+            long at = row.legacy() ? Math.floorDiv(rowTime, 1000L) * 1000 : line[2];
+            if (at >= since && at < to * 1000) {
+                covered[0]++;
+                covered[1] += row.legacy() ? 1 : 0;
+            }
+        }
+        return covered;
+    }
+
+    private long spansSaved = Long.MIN_VALUE;
+    private long spansNow = Long.MIN_VALUE;
+    private Map<Integer, long[]> spans = Map.of();
+
+    /**
+     * Each visible row without per-second counts, by its index, whose node's
+     * previous row the evaluator reads (visible, from the save on): the first
+     * and last second its lines can be in. The first is the previous row's
+     * second; the last is the second of the latest of a second after the
+     * row's time and the {@code until} and {@code written} it keeps.
+     */
+    Map<Integer, long[]> spans(long saved, long now) {
+        if (saved == spansSaved && now == spansNow) {
+            return spans;
+        }
+        List<Integer> visible = new ArrayList<>();
+        for (int r = 0; r < rows.size(); r++) {
+            if (rows.get(r).visibleAt() <= now && rows.get(r).sample().sampleTime().toEpochMilli() >= saved) {
+                visible.add(r);
+            }
+        }
+        visible.sort(Comparator.comparing((Integer r) -> rows.get(r).sample().sampleTime()).thenComparing(r -> r));
+        Map<Integer, long[]> found = new HashMap<>();
+        for (int k = 1; k < visible.size(); k++) {
+            Row row = rows.get(visible.get(k));
+            if (row.legacy() && !row.lines().isEmpty()) {
+                found.put(visible.get(k), new long[] {
+                        Math.floorDiv(rows.get(visible.get(k - 1)).sample().sampleTime().toEpochMilli(), 1000L),
+                        spanEnd(row)});
+            }
+        }
+        spansSaved = saved;
+        spansNow = now;
+        spans = found;
+        return found;
+    }
+
+    /** The last second a row without per-second counts can hold a line in, from the row alone. */
+    static long spanEnd(Row row) {
+        long at = row.sample().sampleTime().toEpochMilli();
+        return Math.floorDiv(Math.max(at + 1000, Math.max(stored(row, "until"), stored(row, "written"))), 1000L);
+    }
+
+    /** A number the row keeps among its per-second counts, or {@code Long.MIN_VALUE}. */
+    private static long stored(Row row, String key) {
+        String json = row.sample().secondCounts();
+        JsonNode value = json == null ? null : read(json).get(key);
+        return value == null ? Long.MIN_VALUE : value.asLong();
     }
 
     /**

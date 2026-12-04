@@ -67,9 +67,11 @@ import org.openintegrationengine.plugins.sentinel.shared.model.MonitorType;
  *   <li>it reads rows from no further back than a window and two allowances
  *       before the first window it judges;</li>
  *   <li>its count is the written lines in the window it reports, one of those
- *       judged, and its span count every written line newly covered (between
- *       the lines in rows with per-second counts and all written lines, where
- *       rows without them are near);</li>
+ *       judged, the lines of a row without per-second counts only where the
+ *       window holds the row's whole span, and every one of them counted
+ *       inside it; and its span count every written line newly covered, a
+ *       row without per-second counts adding all of its lines when its own
+ *       second is newly covered;</li>
  *   <li>"at most N" true only when the lines logged in the deciding window,
  *       lost ones included, number at most N, and none of them was lost; "at
  *       least N" false only when every window judged had fewer than N logged
@@ -80,7 +82,8 @@ import org.openintegrationengine.plugins.sentinel.shared.model.MonitorType;
  *       lines, and "at most N" false only when every one has more than N;</li>
  * </ol>
  * and at the end, that every written line was in a window of an evaluation
- * that ran after its row was written, unless a save came between. A line
+ * that ran after its row was written, unless a save came between (for a row
+ * without per-second counts, the end of its span was). A line
  * that reaches the queue more than the margin late can't be waited for: it is
  * counted at a later second, once, and left out of the "logged" checks.
  */
@@ -131,7 +134,8 @@ class LogWindowSimulationTest {
                     "logged before the first flush after a restart", "nothing new", "several windows",
                     "breach reaching back over the previous end", "two monitors",
                     "one monitor saved while another counted on", "slow line counted by another monitor",
-                    "long window")) {
+                    "long window", "a row without per-second counts held whole",
+                    "a row without per-second counts partly held")) {
                 assertTrue(features.getOrDefault(feature, 0) > 0, "no case with " + feature + ": " + features);
             }
         }
@@ -203,7 +207,10 @@ class LogWindowSimulationTest {
             }
             assertCount(s, w, value.path("count").asLong(), from, to,
                     context + ": the count is the written lines in the deciding window");
-            assertCount(s, w, value.path("spanCount").asLong(), last, covered, context + ": every line newly covered");
+            long[] newly = w.ledger.newlyCovered(last, covered, saved, s.now);
+            assertEquals(newly[0], value.path("spanCount").asLong(), context + ": every line newly covered. "
+                    + w.ledger.visible(s.now, START));
+            assertEquals(newly[1], value.path("spanCountWithoutSeconds").asLong(), context + ": those without seconds");
             verdict(s, w, outcome.getResult(), windows, from, to, context);
             judged.add(new long[] {last, covered, now, length});
         }
@@ -250,10 +257,16 @@ class LogWindowSimulationTest {
 
         /**
          * Exactly the written lines, a row without per-second counts counting
-         * all of its lines at its own second.
+         * all of its lines only in a range holding its whole span.
          */
         static void assertCount(LogWindowScenario s, LogWindowWatch w, long count, long from, long to, String context) {
             long saved = w.monitor.getUpdatedTime().toEpochMilli();
+            for (long[] span : w.ledger.spans(saved, s.now).values()) {
+                if (span[0] < to && span[1] >= from) {
+                    s.features.add(span[0] >= from && span[1] < to ? "a row without per-second counts held whole"
+                            : "a row without per-second counts partly held");
+                }
+            }
             assertEquals(w.ledger.written(from, to, saved, s.now), count, context + ". "
                     + w.ledger.visible(s.now, START));
         }
@@ -267,8 +280,9 @@ class LogWindowSimulationTest {
                 if (line[1] < 0) {
                     continue; // never written
                 }
-                // A line of a row without per-second counts is counted too, at the row's second.
-                long second = Math.floorDiv(LogWindowLedger.countedAt(line, ledger.rows.get((int) line[1])), 1000L);
+                // A row without per-second counts: a window judged must reach the end of its span.
+                LogWindowLedger.Row holding = ledger.rows.get((int) line[1]);
+                long second = holding.legacy() ? LogWindowLedger.spanEnd(holding) : Math.floorDiv(line[2], 1000L);
                 if (second >= lastJudged) {
                     continue; // after the last window
                 }

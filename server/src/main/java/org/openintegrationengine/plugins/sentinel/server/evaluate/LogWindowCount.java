@@ -8,19 +8,13 @@ package org.openintegrationengine.plugins.sentinel.server.evaluate;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.BitSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.PrimitiveIterator;
 import java.util.TreeMap;
 
-import com.fasterxml.jackson.core.JsonFactory;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
-
 import org.openintegrationengine.plugins.sentinel.server.db.MatchSample;
-import org.openintegrationengine.plugins.sentinel.server.log.LogMatchFlushJob;
 import org.openintegrationengine.plugins.sentinel.server.log.LogPipeline;
 
 /**
@@ -34,14 +28,29 @@ import org.openintegrationengine.plugins.sentinel.server.log.LogPipeline;
  * time is where the node's counting had reached: every line logged before it
  * is in that row or an earlier one. Rows carry their count per second of the
  * lines' own time, so a line counts in exactly the windows holding its
- * second, however late its row was written. A row without per-second counts
- * (one whose lines fall in more than {@code LogMatchCounter.MAX_SECONDS}
- * seconds after long failed writes) counts its lines at its own second, and
- * every window that could hold one of them is incomplete: from its node's
- * previous row to the latest of the moment its flush had drained, which it
- * keeps as {@code until} (every line it holds had been matched by then), the
- * second after its own time, and, when a backlog held its time back, when it
- * was written.</p>
+ * second, however late its row was written.</p>
+ *
+ * <p>A row without per-second counts (one whose lines fall in more than
+ * {@code LogMatchCounter.MAX_SECONDS} seconds after long failed writes) only
+ * says its lines are somewhere in its span: from the second of its node's
+ * previous row through the second of the latest of the moment its flush had
+ * drained, which it keeps as {@code until} (every line it holds had been
+ * matched by then), a second after its own time, and, when a backlog held
+ * its time back, when it was written. A window holding the whole span counts
+ * all of the row's lines, and the row doesn't make it incomplete. A window
+ * overlapping the span without holding all of it counts none of them and is
+ * incomplete. When the node's previous row wasn't read, or is before the
+ * first second counted (the window range's start or the save), the span's
+ * start isn't known: no window counts the row's lines, and every window
+ * overlapping the time up to its span's end is incomplete.</p>
+ *
+ * <p>After failed writes, the gap between the node's previous row and this
+ * one is longer than the coverage allowance (at most 1,200 seconds, less
+ * than the 3,600 seconds such a row spans), so that gap makes every window
+ * holding the span incomplete anyway, and such a window can only decide "at
+ * least". A window holding the span is complete only when the row came from
+ * a matcher catching up a backlog, more than 3,600 distinct seconds drained
+ * in one flush with no failed writes.</p>
  *
  * <p>A window is <b>complete</b>, so a low count is evidence, when every node
  * with rows read watched all of it: no stretch of the window lies before the
@@ -56,16 +65,6 @@ import org.openintegrationengine.plugins.sentinel.server.log.LogPipeline;
  * had reached.</p>
  */
 final class LogWindowCount {
-
-    /**
-     * Reads count rows' JSON without Jackson's shared table of field names.
-     * Every per-second key is a new name, and with that table each row's
-     * parse copied it: about 2,400 bytes a key, against about 130 without it
-     * (measured on rows of 30 keys, Jackson 2.14.3). The names themselves
-     * are read the same either way.
-     */
-    private static final ObjectMapper COUNT_ROWS = new ObjectMapper(
-            JsonFactory.builder().disable(JsonFactory.Feature.CANONICALIZE_FIELD_NAMES).build());
 
     private LogWindowCount() {
     }
@@ -153,11 +152,11 @@ final class LogWindowCount {
                 MatchSample after = i + 1 < rows.size() && rows.get(i + 1).nodeId().equals(row.nodeId())
                         ? rows.get(i + 1) : null;
                 if (firstOfNode) {
-                    node = new LogWindowNodeCounts(row.nodeId(), pairsAtMost(rows, i));
+                    node = new LogWindowNodeCounts(row.nodeId(), LogCountRow.pairsAtMost(rows, i));
                     nodes.add(node);
                 }
                 long at = row.sampleTime().toEpochMilli();
-                Stored stored = Stored.read(row, node, counted, lastEnd);
+                LogCountRow stored = LogCountRow.read(row, node, counted, lastEnd);
                 long written = stored.writtenAt(row);
                 long since = previous == null ? start : floorSecond(previous.sampleTime().toEpochMilli());
                 if (previous == null) {
@@ -174,17 +173,15 @@ final class LogWindowCount {
                 }
                 if (!stored.hasSeconds() && row.matchCount() > 0) {
                     // Its lines' own seconds weren't kept (more than a row keeps, after a long write
-                    // outage): they count at the row's own second, and every window that could hold
-                    // one is incomplete, up to the drain of the row's flush (see the class comment).
-                    long second = floorSecond(at);
-                    if (second >= counted && second < lastEnd) {
-                        node.add(second, row.matchCount());
-                    }
+                    // outage): they count only in a window holding its whole span (see the class comment).
                     long drained = Math.max(at + LogPipeline.APPENDER_MARGIN_MILLIS, written);
                     if (stored.until() != null) {
                         drained = Math.max(drained, stored.until());
                     }
-                    uncovered.add(new long[] {since, floorSecond(drained)});
+                    // Without the previous row read, or with it before the first second counted, the
+                    // span's start isn't known.
+                    node.addSpan(previous != null && since >= counted ? since : Long.MIN_VALUE, floorSecond(drained),
+                            row.matchCount(), at);
                 }
                 previousWritten = written;
                 if (after == null) {
@@ -237,17 +234,73 @@ final class LogWindowCount {
             return linesBetween(end - length, end);
         }
 
-        /** Whether the window ending at {@code end} was watched throughout and lost no line. */
+        /**
+         * Whether the window ending at {@code end} was watched throughout,
+         * lost no line, and holds the whole span of every row without
+         * per-second counts that it overlaps.
+         */
         boolean complete(long end) {
             if (!everyNodeWriting) {
                 return false;
+            }
+            for (LogWindowNodeCounts node : nodes) {
+                for (int k = 0; k < node.spans(); k++) {
+                    boolean overlaps = node.spanFrom(k) <= end - 1 && node.spanTo(k) >= end - length;
+                    boolean holds = node.spanFrom(k) >= end - length && node.spanTo(k) <= end - 1;
+                    if (overlaps && !holds) {
+                        return false;
+                    }
+                }
             }
             // The first stretch ending at or after the window's first second must start after its last.
             int i = firstAtOrAfter(uncoveredTo, uncoveredTo.length, end - length);
             return i == uncoveredTo.length || uncoveredFrom[i] > end - 1;
         }
 
-        /** The lines counted in the seconds from {@code from} up to {@code to}, by their own second. */
+        /**
+         * The lines newly covered in the seconds from {@code from} up to
+         * {@code to}, for {@code spanCount}: by their own second, and all the
+         * lines of every row without per-second counts whose own second is in
+         * them. Evaluations cover ranges that don't overlap, so each such row
+         * is in one at most.
+         */
+        long linesNewlyCovered(long from, long to) {
+            long lines = 0;
+            for (LogWindowNodeCounts node : nodes) {
+                lines += node.linesNewlyCovered(from, to);
+            }
+            return lines;
+        }
+
+        /** Of {@link #linesNewlyCovered}, the lines of rows without per-second counts. */
+        long linesWithoutSeconds(long from, long to) {
+            long lines = 0;
+            for (LogWindowNodeCounts node : nodes) {
+                lines += node.linesOfRowsAt(from, to);
+            }
+            return lines;
+        }
+
+        /**
+         * Whether the window ending at {@code end} counts the lines of this
+         * node's row at this time with this many lines: always for a row with
+         * per-second counts, and for one without them only when the window
+         * holds its whole span.
+         */
+        boolean countsRow(String nodeId, Instant time, long count, long end) {
+            for (LogWindowNodeCounts node : nodes) {
+                if (node.nodeId().equals(nodeId) && !node.countsRow(time.toEpochMilli(), count, end - length, end)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * The lines counted in the seconds from {@code from} up to {@code to}:
+         * by their own second, and those of every row without per-second
+         * counts whose whole span is in the range.
+         */
         long linesBetween(long from, long to) {
             long lines = 0;
             for (LogWindowNodeCounts node : nodes) {
@@ -275,6 +328,14 @@ final class LogWindowCount {
             for (int i = 0; i < uncoveredFrom.length; i++) {
                 cut(cuts, uncoveredFrom[i] + 1);
                 cut(cuts, uncoveredTo[i] + length + 1);
+            }
+            for (LogWindowNodeCounts node : nodes) {
+                for (int k = 0; k < node.spans(); k++) {
+                    cut(cuts, node.spanFrom(k) + 1);           // the first window overlapping a span
+                    cut(cuts, node.spanTo(k) + 1);             // the first that can hold all of it
+                    cut(cuts, node.spanFrom(k) + length + 1);  // the first starting after its start
+                    cut(cuts, node.spanTo(k) + length + 1);    // the first past it
+                }
             }
             return new PrimitiveIterator.OfLong() {
                 /** The next piece's first end, as a bit; {@code -1} once the last piece is next. */
@@ -336,108 +397,9 @@ final class LogWindowCount {
         }
     }
 
-    /**
-     * The most (second, lines) pairs the node whose rows start at {@code i}
-     * can add: per row, one per field of its stored JSON (each field has a
-     * colon) or the one a row without per-second counts adds. Read from the
-     * text without parsing it.
-     */
-    private static int pairsAtMost(List<MatchSample> rows, int i) {
-        String nodeId = rows.get(i).nodeId();
-        long pairs = 0;
-        for (int j = i; j < rows.size() && rows.get(j).nodeId().equals(nodeId); j++) {
-            String json = rows.get(j).secondCounts();
-            pairs++;
-            for (int c = 0; json != null && c < json.length(); c++) {
-                if (json.charAt(c) == ':') {
-                    pairs++;
-                }
-            }
-        }
-        return (int) Math.min(pairs, Integer.MAX_VALUE - 8);
-    }
-
-    /**
-     * What a row's stored JSON says, read once: whether it holds per-second
-     * counts that add up to its count (those in range go straight into its
-     * node's counts), its {@code until} and its {@code written}. The keys
-     * {@code until} and {@code written} are not seconds.
-     */
-    private record Stored(boolean hasSeconds, Long until, Long written) {
-        private static final Stored NONE = new Stored(false, null, null);
-
-        /** @param node where the per-second counts from {@code from} up to {@code to} go, or {@code null} */
-        static Stored read(MatchSample row, LogWindowNodeCounts node, long from, long to) {
-            if (row.secondCounts() == null || row.secondCounts().isBlank()) {
-                return NONE;
-            }
-            JsonNode stored;
-            try {
-                stored = COUNT_ROWS.readTree(row.secondCounts());
-            } catch (Exception unreadable) {
-                return NONE;
-            }
-            if (stored == null || !stored.isObject()) {
-                return NONE;
-            }
-            Long until = longValue(stored.get(LogMatchFlushJob.UNTIL));
-            Long written = longValue(stored.get(LogMatchFlushJob.WRITTEN));
-            int mark = node == null ? 0 : node.size();
-            long total = 0L;
-            boolean seconds = true;
-            for (Iterator<Map.Entry<String, JsonNode>> fields = stored.fields(); fields.hasNext(); ) {
-                Map.Entry<String, JsonNode> field = fields.next();
-                if (LogMatchFlushJob.UNTIL.equals(field.getKey()) || LogMatchFlushJob.WRITTEN.equals(field.getKey())) {
-                    continue;
-                }
-                long second;
-                try {
-                    second = Long.parseLong(field.getKey());
-                } catch (NumberFormatException notASecond) {
-                    seconds = false;
-                    break;
-                }
-                long matches = field.getValue().asLong();
-                total += matches;
-                if (node != null && second >= from && second < to) {
-                    node.add(second, matches);
-                }
-            }
-            seconds &= total == row.matchCount();
-            if (!seconds && node != null) {
-                node.truncate(mark);
-            }
-            return new Stored(seconds, until, written);
-        }
-
-        private static Long longValue(JsonNode value) {
-            return value != null && value.canConvertToLong() ? value.asLong() : null;
-        }
-
-        /**
-         * When the row was written, in epoch milliseconds: its {@code written},
-         * kept when a matcher backlog held its time back, or else its time,
-         * which is then within a second of the write.
-         */
-        long writtenAt(MatchSample row) {
-            long at = row.sampleTime().toEpochMilli();
-            return written != null ? Math.max(written, at) : at;
-        }
-
-        /**
-         * The latest moment, in epoch milliseconds, a line an incomplete row
-         * is missing could have been logged: its {@code until}, or, for a row
-         * written before that was kept, the node's next row's time (its own
-         * when newest).
-         */
-        long lostUntil(MatchSample row, MatchSample after) {
-            return until != null ? until : (after != null ? after : row).sampleTime().toEpochMilli();
-        }
-    }
-
-    /** When a row was written, in epoch milliseconds; see {@link Stored#writtenAt}. */
+    /** When a row was written, in epoch milliseconds; see {@link LogCountRow#writtenAt}. */
     static long writtenAt(MatchSample row) {
-        return Stored.read(row, null, 0, 0).writtenAt(row);
+        return LogCountRow.read(row, null, 0, 0).writtenAt(row);
     }
 
     /** Index of the first of the first {@code size} values at or after {@code x}, in an ascending array. */

@@ -52,7 +52,8 @@ public final class LogMatchCounter {
      * Most distinct seconds a pending tally keeps per-second counts for. A
      * collector interval needs at most one per second; only counts held back
      * by failed writes for over an hour go past it, and then the tally keeps
-     * its total alone, so its row is judged by its whole interval.
+     * its total alone, which counts only in a window holding all the time its
+     * lines can be in.
      */
     public static final int MAX_SECONDS = 3_600;
 
