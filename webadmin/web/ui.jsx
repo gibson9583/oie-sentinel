@@ -158,7 +158,7 @@ export function severityChipNode(severity) {
 /* ---- monitor types ------------------------------------------------------ */
 
 export const MONITOR_TYPE_ORDER = ['INACTIVITY', 'LOW_VOLUME', 'ANOMALY', 'CONNECTION_STATUS',
-    'ERROR_RATE', 'QUEUE_DEPTH', 'CHANNEL_STATE'];
+    'ERROR_RATE', 'QUEUE_DEPTH', 'CHANNEL_STATE', 'LOG_EVENTS'];
 
 // defaultConfig mirrors the configJson shapes in webadmin-contract.md; the
 // monitors page seeds new-monitor editors from it.
@@ -213,7 +213,45 @@ export const MONITOR_TYPE_META = {
         // ignore this monitor.
         defaultConfig: { alertOnStates: ['STOPPED', 'PAUSED', 'UNDEPLOYED'], minDurationSeconds: 300 },
     },
+    LOG_EVENTS: {
+        label: 'Log lines',
+        description: 'Lines the engine logs, matched by level, logger name and pattern.',
+        // The Log kind: scope is always ALL and its alerts carry no channel.
+        kind: 'LOG',
+        defaultConfig: {
+            minLevel: 'ERROR', loggerPrefix: '', pattern: '', condition: 'AT_LEAST', threshold: 1,
+            windowSeconds: 300, outcome: 'PROBLEM', clearMode: 'CONDITION', clearAfterSeconds: 3600,
+            includeMatches: false,
+        },
+    },
 };
+
+/* What a monitor watches, the editor's first choice. */
+export const MONITOR_KINDS = [
+    { key: 'CHANNEL', label: 'Channel', description: 'Watches channels: traffic, errors, queues, connectors and state.' },
+    { key: 'LOG', label: 'Log', description: 'Watches the lines the engine logs.' },
+];
+
+/** 'LOG' for LOG_EVENTS, 'CHANNEL' for every other type. The server refuses a
+    saved monitor that changes kind, and suppression across kinds. */
+export function monitorKind(type) {
+    return (MONITOR_TYPE_META[type] && MONITOR_TYPE_META[type].kind) || 'CHANNEL';
+}
+
+/* Shown where a channel name would go for a Log problem or notification. */
+export const LOG_LABEL = 'Log';
+
+/** True for a Log problem or notification: no channel (subjectType SERVER on the wire). */
+export function isLogAlert(event) {
+    return !!event && event.subjectType === 'SERVER';
+}
+
+/** How a dispatch row shows: its result, the text for the Error column, and whether it failed. */
+export function dispatchOutcome(row) {
+    const message = (row && row.errorMessage) || '';
+    const sent = !!(row && row.success);
+    return { result: sent ? 'Sent' : 'Failed', detail: message, failed: !sent, sent };
+}
 
 /* ---- formatting --------------------------------------------------------- */
 
@@ -248,17 +286,33 @@ export function fmtNum(n) {
 
 /* ---- hooks -------------------------------------------------------------- */
 
+/** True while a user is signed in and the Sentinel view is the open one; background polls check it. */
+export function viewIsActive() {
+    try {
+        return !!platform.store.getState('user')
+            && String(platform.router.currentPath() || '').startsWith('/sentinel');
+    } catch (e) {
+        return false;
+    }
+}
+
 /**
  * Async fetch hook: { data, error, loading, reload }. `error` is already
  * errText()-humanized. The fetch re-runs when deps change or reload() is
  * called; stale resolutions after unmount/re-run are dropped.
+ *
+ * refresh() re-reads like reload() but quietly: the data and any earlier error
+ * stay as they are until the new answer arrives, so a poll does not flash a
+ * loading state or hide a standing error while it is in flight.
  */
 export function useApi(fn, deps) {
     const [state, setState] = React.useState({ data: null, error: null, loading: true });
     const [tick, setTick] = React.useState(0);
+    const quietRef = React.useRef(false);
     React.useEffect(() => {
         let cancelled = false;
-        setState((s) => ({ ...s, loading: true, error: null }));
+        if (quietRef.current) quietRef.current = false;
+        else setState((s) => ({ ...s, loading: true, error: null }));
         Promise.resolve().then(fn).then(
             (data) => { if (!cancelled) setState({ data, error: null, loading: false }); },
             (e) => { if (!cancelled) setState((s) => ({ ...s, error: errText(e), loading: false })); },
@@ -267,7 +321,8 @@ export function useApi(fn, deps) {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, deps ? [...deps, tick] : [tick]);
     const reload = React.useCallback(() => setTick((t) => t + 1), []);
-    return { data: state.data, error: state.error, loading: state.loading, reload };
+    const refresh = React.useCallback(() => { quietRef.current = true; setTick((t) => t + 1); }, []);
+    return { data: state.data, error: state.error, loading: state.loading, reload, refresh };
 }
 
 /**
@@ -669,16 +724,19 @@ function unlistedOptions(value, multiple, listed, label) {
         .map((v) => <option key={`unlisted:${v}`} value={v}>{label(v)}</option>);
 }
 
-function PickerShell({ loading, error, reload, children }) {
+function PickerShell({ loading, error, reload, ariaLabel, children }) {
     if (error) {
         return (
             <span className="sn-picker-err">
                 <span className="text-err" title={error}>load failed</span>
-                <button type="button" className="btn btn-sm" onClick={reload}>Retry</button>
+                <button type="button" className="btn btn-sm" onClick={reload}
+                    aria-label={ariaLabel ? `Retry loading the ${ariaLabel.toLowerCase()} list` : 'Retry loading the list'}>
+                    Retry
+                </button>
             </span>
         );
     }
-    if (loading) return <select disabled><option>Loading…</option></select>;
+    if (loading) return <select disabled aria-label={ariaLabel}><option>Loading…</option></select>;
     return children;
 }
 
@@ -742,12 +800,12 @@ export function coverageFrom(coverage) {
  * one fetch across pickers). Single: value = channelId ('' = the emptyLabel
  * row). multiple: value = channelId[].
  */
-export function ChannelPicker({ value, onChange, channels, multiple, emptyLabel = 'All channels', size }) {
+export function ChannelPicker({ value, onChange, channels, multiple, emptyLabel = 'All channels', size, ariaLabel }) {
     const self = useApi(() => (channels ? Promise.resolve(channels) : getCoreChannels()), [channels]);
     const list = self.data || [];
     return (
-        <PickerShell loading={self.loading} error={self.error} reload={self.reload}>
-            <select multiple={multiple || undefined} size={multiple ? (size || 5) : undefined}
+        <PickerShell loading={self.loading} error={self.error} reload={self.reload} ariaLabel={ariaLabel}>
+            <select aria-label={ariaLabel} multiple={multiple || undefined} size={multiple ? (size || 5) : undefined}
                 value={multiple ? (value || []) : (value == null ? '' : value)}
                 onChange={(e) => onChange && onChange(multiple ? multiValue(e) : e.target.value)}>
                 {!multiple ? <option value="">{emptyLabel}</option> : null}
@@ -765,12 +823,12 @@ export function ChannelPicker({ value, onChange, channels, multiple, emptyLabel 
 
 /** Channel-group select fed from GET /core/channelGroups; same value contract
     as ChannelPicker (group ids). */
-export function ChannelGroupPicker({ value, onChange, groups, multiple, emptyLabel = 'All groups', size }) {
+export function ChannelGroupPicker({ value, onChange, groups, multiple, emptyLabel = 'All groups', size, ariaLabel }) {
     const self = useApi(() => (groups ? Promise.resolve(groups) : getCoreChannelGroups()), [groups]);
     const list = self.data || [];
     return (
-        <PickerShell loading={self.loading} error={self.error} reload={self.reload}>
-            <select multiple={multiple || undefined} size={multiple ? (size || 5) : undefined}
+        <PickerShell loading={self.loading} error={self.error} reload={self.reload} ariaLabel={ariaLabel}>
+            <select aria-label={ariaLabel} multiple={multiple || undefined} size={multiple ? (size || 5) : undefined}
                 value={multiple ? (value || []) : (value == null ? '' : value)}
                 onChange={(e) => onChange && onChange(multiple ? multiValue(e) : e.target.value)}>
                 {!multiple ? <option value="">{emptyLabel}</option> : null}
@@ -787,12 +845,12 @@ export function ChannelGroupPicker({ value, onChange, groups, multiple, emptyLab
 /** Monitor select fed from GET /monitors; same value contract as
     ChannelPicker but values are monitor ids as STRINGS (condition rows and
     filter params are string-typed on the wire). */
-export function MonitorPicker({ value, onChange, monitors, multiple, emptyLabel = 'All monitors', size }) {
+export function MonitorPicker({ value, onChange, monitors, multiple, emptyLabel = 'All monitors', size, ariaLabel }) {
     const self = useApi(() => (monitors ? Promise.resolve(monitors) : listMonitors()), [monitors]);
     const list = Array.isArray(self.data) ? self.data : [];
     return (
-        <PickerShell loading={self.loading} error={self.error} reload={self.reload}>
-            <select multiple={multiple || undefined} size={multiple ? (size || 5) : undefined}
+        <PickerShell loading={self.loading} error={self.error} reload={self.reload} ariaLabel={ariaLabel}>
+            <select aria-label={ariaLabel} multiple={multiple || undefined} size={multiple ? (size || 5) : undefined}
                 value={multiple ? (value || []) : (value == null ? '' : value)}
                 onChange={(e) => onChange && onChange(multiple ? multiValue(e) : e.target.value)}>
                 {!multiple ? <option value="">{emptyLabel}</option> : null}
@@ -809,12 +867,12 @@ export function MonitorPicker({ value, onChange, monitors, multiple, emptyLabel 
 /** Channel-tag select fed from GET /core/tags; same value contract as
     ChannelPicker (tag ids). <option> can't carry arbitrary markup, so the
     tag's color tints the option text instead of rendering a swatch. */
-export function TagPicker({ value, onChange, tags, multiple, emptyLabel = 'All tags', size }) {
+export function TagPicker({ value, onChange, tags, multiple, emptyLabel = 'All tags', size, ariaLabel }) {
     const self = useApi(() => (tags ? Promise.resolve(tags) : getCoreTags()), [tags]);
     const list = self.data || [];
     return (
-        <PickerShell loading={self.loading} error={self.error} reload={self.reload}>
-            <select multiple={multiple || undefined} size={multiple ? (size || 5) : undefined}
+        <PickerShell loading={self.loading} error={self.error} reload={self.reload} ariaLabel={ariaLabel}>
+            <select aria-label={ariaLabel} multiple={multiple || undefined} size={multiple ? (size || 5) : undefined}
                 value={multiple ? (value || []) : (value == null ? '' : value)}
                 onChange={(e) => onChange && onChange(multiple ? multiValue(e) : e.target.value)}>
                 {!multiple ? <option value="">{emptyLabel}</option> : null}
@@ -892,7 +950,7 @@ export function FilterBar({ value, onChange, monitors, channels }) {
 
 /* ---- Action condition builder ------------------------------------------- */
 
-export const EVENT_TYPES = ['PROBLEM', 'RESOLVED'];
+export const EVENT_TYPES = ['PROBLEM', 'RESOLVED', 'NOTIFICATION'];
 
 // Field/operator matrix per ActionConditionMatcher (server contract): rows are
 // ANDed; IN takes an array value; unknown field/op fails closed server-side.

@@ -73,8 +73,9 @@ export const platform = {
     React,
     apiVersion: '4.6.0',
     ui: {
-        h: () => ({ style: {}, appendChild: noop, addEventListener: noop, replaceChildren: noop }),
-        toast: noop, modal: noop, clear: noop, icon: noop,
+        h: () => ({ style: {}, value: '', appendChild: noop, addEventListener: noop, replaceChildren: noop }),
+        // A test that wants to see a dialog sets globalThis.__sentinelModal; modal is read at module load.
+        toast: noop, modal: (...args) => (globalThis.__sentinelModal || noop)(...args), clear: noop, icon: noop,
         fmtNumber: (v) => String(v), fmtDate: (v) => String(v),
     },
     api: {
