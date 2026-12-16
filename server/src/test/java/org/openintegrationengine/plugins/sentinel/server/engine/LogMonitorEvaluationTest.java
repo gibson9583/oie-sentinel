@@ -536,6 +536,44 @@ class LogMonitorEvaluationTest {
         assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(eachId).getStatus());
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {1, 5})
+    void aResumedSweepUsesSpareCapacityForFreshRowsAndStillRevisitsHeldRows(int fresh) {
+        Monitor monitor = database.logMonitor("burst", "{\"condition\":\"EACH\",\"outcome\":\"NOTIFICATION\"}");
+        List<Long> ids = new ArrayList<>();
+        Runnable arrive = () -> ids.add(AlertEventRepository.insertAlertEvent(
+                LogNotifications.notification(monitor, "match", "{}", NOW)).getId());
+        List<Long> attempted = new ArrayList<>();
+        // One slot refills after each dispatch. Leave all rows pending as if held by storm control.
+        dispatch.when(ActionDispatcher::notificationRetryCapacity).thenReturn(1);
+        dispatch.when(() -> ActionDispatcher.onAlertOpened(any(), any())).thenAnswer(call -> {
+            AlertEvent event = call.getArgument(0);
+            attempted.add(event.getId());
+            return null;
+        });
+        var retries = new TriggerEvaluatorJob.PendingNotificationRetries();
+        LeaseFence fence = LeaseFence.unmanaged();
+        for (int i = 0; i < 5; i++) arrive.run();
+        retries.retry(fence);
+        assertEquals(ids.subList(0, 4), attempted);
+
+        // Finish the first range and use three pages of the next range.
+        for (int i = 0; i < 4; i++) arrive.run();
+        retries.retry(fence);
+        assertEquals(ids.subList(0, 8), attempted);
+
+        // Finishing the resumed range costs one page. Up to three fresh rows fit in this tick.
+        for (int i = 0; i < fresh; i++) arrive.run();
+        retries.retry(fence);
+        assertEquals(ids.subList(0, Math.min(ids.size(), 12)), attempted);
+
+        // A continuous stream must not keep the oldest held rows waiting indefinitely.
+        attempted.clear();
+        arrive.run();
+        retries.retry(fence);
+        assertEquals(ids.subList(0, 4), attempted);
+    }
+
     @Test
     void notificationRetriesResumeWhenQueueSpaceRunsOutAndVisitNewArrivalsBeforeWrapping() {
         Monitor monitor = database.logMonitor("notification backlog", "{}");
