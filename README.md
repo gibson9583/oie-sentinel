@@ -1,6 +1,6 @@
 # OIE Sentinel
 
-Sentinel 1.3.0 targets OIE **4.6.0 and 4.7.0**. See the [release notes](docs/releases/1.3.0.md) for Log monitors, database fixes and the schema upgrade from 1.2.2.
+Sentinel 1.3.0 targets OIE **4.6.0 and 4.7.0**. See [GitHub Releases](https://github.com/gibson9583/oie-sentinel/releases) for downloads and release notes.
 
 Sentinel monitors [Open Integration Engine](https://openintegrationengine.org) channels and
 engine logs. The Web Administrator dashboard shows open problems and one-off notifications.
@@ -59,8 +59,6 @@ stopped counts from its own first tick, so it breaches one minimum-duration late
 immediately.
 
 ### Log monitors watch the engine log
-
-[Set up a Log monitor](https://github.com/gibson9583/oie-sentinel/wiki/Log-monitors) with a worked heartbeat example, action routing and screenshots.
 
 The monitor editor asks for the kind first: **Channel** for the seven channel types above, or
 **Log** for the Log lines type. A Log monitor's condition is **Each occurrence** (each matching
@@ -437,10 +435,10 @@ leader's first collector tick records zero deltas rather than counting each chan
 total as one interval, so one tick of sampling is lost on failover by design. Leadership changes
 are logged at INFO, naming the node — the first thing to check during an HA incident.
 
-Upgrading from 1.2.2 to 1.3.0 migrates the database from schema 13 to 15.
 Stop Sentinel on every node and take a consistent backup before upgrading. Install the
 same archive everywhere before restarting. Mixed versions and plugin-only downgrades are
-unsupported. Follow the [upgrade and rollback procedure](docs/releases/1.3.0.md#upgrading).
+unsupported. For rollback, restore the pre-upgrade database backup and matching encryption
+material, then reinstall the previous extension on every node before restarting.
 
 ## Install
 
@@ -554,12 +552,6 @@ oie-sentinel/
 ```
 
 ## Releasing
-
-See the [1.3.0 release notes](docs/releases/1.3.0.md), including the cluster upgrade and rollback instructions.
-
-```bash
-git tag v1.3.0 && git push origin v1.3.0
-```
 
 The tag must match `oie.json`'s `version`. CI builds the bundle, stages a **draft** GitHub Release
 with the zip and its `.sha256` sidecar; publishing the release (a human step) triggers the optional
