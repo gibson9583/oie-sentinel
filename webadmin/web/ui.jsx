@@ -297,35 +297,39 @@ export function viewIsActive() {
 }
 
 /**
- * Async fetch hook: { data, error, loading, reload }. `error` is already
+ * Async fetch hook: { data, error, loading, refreshing, reload }. `error` is already
  * errText()-humanized. The fetch re-runs when deps change or reload() is
  * called; stale resolutions after unmount/re-run are dropped.
  *
  * refresh() re-reads like reload() but quietly: the data and any earlier error
- * stay as they are until the new answer arrives. Poll with refreshIfIdle()
+ * stay as they are until the new answer arrives, and refreshing is true
+ * meanwhile. Poll with refreshIfIdle()
  * to give the current request time to finish. Set discardDataOnError when a
  * failed read invalidates the previous answer.
  */
 export function useApi(fn, deps, { discardDataOnError = false } = {}) {
-    const [state, setState] = React.useState({ data: null, error: null, loading: true });
+    const [state, setState] = React.useState({ data: null, error: null, loading: true, refreshing: false });
     const [tick, setTick] = React.useState(0);
     const quietRef = React.useRef(false);
     const pendingRef = React.useRef(null);
     React.useEffect(() => {
         let cancelled = false;
         pendingRef.current = true;
-        if (quietRef.current) quietRef.current = false;
-        else setState((s) => ({ ...s, loading: true, error: null }));
+        if (quietRef.current) {
+            quietRef.current = false;
+            setState((s) => ({ ...s, refreshing: true }));
+        } else setState((s) => ({ ...s, loading: true, refreshing: false, error: null }));
         Promise.resolve().then(fn).then(
             (data) => {
                 if (cancelled) return;
                 pendingRef.current = false;
-                setState({ data, error: null, loading: false });
+                setState({ data, error: null, loading: false, refreshing: false });
             },
             (e) => {
                 if (cancelled) return;
                 pendingRef.current = false;
-                setState((s) => ({ data: discardDataOnError ? null : s.data, error: errText(e), loading: false }));
+                setState((s) => ({ data: discardDataOnError ? null : s.data, error: errText(e), loading: false,
+                    refreshing: false }));
             },
         );
         return () => { cancelled = true; pendingRef.current = null; };
@@ -340,7 +344,8 @@ export function useApi(fn, deps, { discardDataOnError = false } = {}) {
     const refreshIfIdle = React.useCallback(() => {
         if (pendingRef.current === false) refresh();
     }, [refresh]);
-    return { data: state.data, error: state.error, loading: state.loading, reload, refresh, refreshIfIdle };
+    return { data: state.data, error: state.error, loading: state.loading, refreshing: state.refreshing, reload, refresh,
+        refreshIfIdle };
 }
 
 /**

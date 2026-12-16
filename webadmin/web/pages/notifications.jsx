@@ -189,7 +189,9 @@ function NotificationDetail({ item, label, onBack }) {
                 <div className="sn-hint" style={{ marginBottom: 8 }}>
                     <span className="text-err">Could not load the notification.</span> {detail.error}{' '}
                     <button className="btn btn-sm" aria-label="Retry loading the notification"
-                        onClick={detail.refresh}>Retry</button>
+                        onClick={detail.refresh}>
+                        {detail.refreshing ? 'Retrying…' : 'Retry'}
+                    </button>
                 </div>
             ) : null}
             <NotificationBody event={ev} detail={d} label={label} matchesNote={matchesNote}

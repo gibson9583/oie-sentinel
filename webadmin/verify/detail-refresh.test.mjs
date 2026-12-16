@@ -49,6 +49,12 @@ function host(mod, ev) {
 }
 const buttons = (tree) => tree.filter((n) => n && n.type === 'button').map((n) => textOf(n));
 
+/* While a retry is in flight its button says so. */
+function assertRetrying(view) {
+    const retry = view.find((n) => n?.type === 'button' && /^Retry/.test(textOf(n)));
+    assert.equal(textOf(retry), 'Retrying…');
+}
+
 const NOTE_HINT = 'Matched lines are not shown because the notification could not be refreshed.';
 const PROBLEM_HINT = 'Matched lines are not shown because the problem could not be refreshed.';
 
@@ -97,6 +103,7 @@ async function failedRefresh(mod, component, props, ev) {
 test('the Dashboard inline detail re-reads on a poll and drops the matched lines when the re-read fails', async () => {
     const { failed, pending } = await failedRefresh(dashboard, dashboard.ProblemInline,
         { problem: event(), channelNameOf: () => '?', onBack: () => {} }, event());
+    assertRetrying(pending);
     for (const view of [failed, pending]) {
         const shown = textOf(view);
         assert.equal(shown.includes(LINE), false, shown);
@@ -109,6 +116,7 @@ test('the Notifications detail re-reads on a poll and drops the matched lines wh
     const note = event({ id: 31, kind: 'NOTIFICATION', status: 'RESOLVED' });
     const { failed, pending } = await failedRefresh(notifications, notifications.NotificationDetail,
         { item: note, label: 'Log', onBack: () => {} }, note);
+    assertRetrying(pending);
     for (const view of [failed, pending]) {
         const shown = textOf(view);
         assert.equal(shown.includes(LINE), false, shown);
@@ -219,7 +227,7 @@ for (const [name, mod, component, propsFor, makeEvent] of detailViews) {
             h.polls()[0].fn();
             view.render(props);
             await settle();
-            view.render(props).find((n) => n?.type === 'button' && textOf(n) === 'Retry').props.onClick();
+            view.render(props).find((n) => n?.type === 'button' && /^Retry/.test(textOf(n))).props.onClick();
             view.render(props);
             await settle();
             assert.equal(pending.length, 2, 'the manual retry starts immediately');

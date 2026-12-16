@@ -432,6 +432,8 @@ final class DatabaseMatrixSupport {
         assertTrue(columnExists(connection, "sentinel_match_sample", "complete"), vendor + " missing match sample complete");
         assertTrue(columnExists(connection, "sentinel_match_sample", "second_counts"),
                 vendor + " missing match sample per-second counts");
+        assertTrue(indexExists(connection, "sentinel_match_sample", "idx_sentinel_match_node_id"),
+                vendor + " missing match sample writer index");
     }
 
     /**

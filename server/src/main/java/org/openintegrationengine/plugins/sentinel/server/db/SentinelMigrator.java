@@ -113,7 +113,7 @@ import org.slf4j.LoggerFactory;
  *   <li><b>15</b>: Per-second match counts. Adds {@code second_counts} to
  *       {@code sentinel_match_sample}, so a Log window counts lines to the
  *       second of their own time; rows written before it keep only their
- *       total.</li>
+ *       total. Adds the per-writer row index for delayed-count reads.</li>
  * </ul>
  * <p>Versions 7 to 12 shipped together in 1.1.1, after released schema v6, and
  * 13 shipped in 1.2.0.
@@ -333,7 +333,9 @@ public class SentinelMigrator extends Migrator {
                         if (!indexExists("sentinel_alert_event", "idx_sentinel_alert_kind", "event_kind, opened_time")) {
                             return 13;
                         }
-                        return columnExists("sentinel_match_sample", "second_counts") ? 15 : 14;
+                        return columnExists("sentinel_match_sample", "second_counts")
+                                && indexExists("sentinel_match_sample", "idx_sentinel_match_node_id",
+                                        "monitor_id, node_id, id") ? 15 : 14;
                     }
                     return 8;
                 }
@@ -489,9 +491,10 @@ public class SentinelMigrator extends Migrator {
 
     /**
      * Per-second match counts on each count row, so the evaluator can judge a
-     * window to the second, also after a delayed write. One column added in a
-     * single statement, so it cannot be partial; rows written before it read
-     * as NULL and are judged by their whole interval.
+     * window to the second, also after a delayed write. Rows written before it
+     * read as NULL and are judged by their whole interval. The writer index
+     * follows as a separately guarded step and marks completion for {@link
+     * #detectFromState()}.
      */
     private void applyV15() throws MigrationException {
         log.info("Applying Sentinel schema v15 (per-second match counts)");
@@ -503,6 +506,7 @@ public class SentinelMigrator extends Migrator {
             default -> throw new MigrationException("Unsupported Sentinel database " + getDatabaseType());
         };
         addColumnIfAbsent("sentinel_match_sample", "second_counts", text);
+        createIndexIfAbsent("sentinel_match_sample", "idx_sentinel_match_node_id", "monitor_id, node_id, id");
     }
 
     /**
