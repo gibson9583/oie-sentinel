@@ -298,13 +298,17 @@ public class TriggerEvaluatorJob implements Job {
         private LeaseFence fence;
         private long after;
         private long through;
-        private boolean includedNewArrivals;
+        // A sweep can resume its original range and one extension. Any further
+        // arrivals can use spare pages in this tick only, so held rows get another turn.
+        private enum Range { ORIGINAL, EXTENSION, SPARE }
+        private Range range = Range.ORIGINAL;
 
         synchronized void retry(LeaseFence current) {
-            if (!current.equals(fence)) {
+            if (!current.equals(fence) || range == Range.SPARE) {
                 fence = current;
                 finishSweep();
             }
+            Range startedIn = range;
             for (int page = 0; page < MAX_PAGES; page++) {
                 int limit = Math.min(PAGE_SIZE, ActionDispatcher.notificationRetryCapacity());
                 if (limit == 0 || !SentinelLeadership.recheckFence(current)) {
@@ -332,22 +336,24 @@ public class TriggerEvaluatorJob implements Job {
                     after = event.getId();
                 }
                 if (events.size() < limit || after == through) {
-                    // Spend spare capacity on arrivals beyond this sweep once.
-                    // The disjoint ranges prevent retries of the same row in this tick.
-                    if (!includedNewArrivals && page + 1 < MAX_PAGES
-                            && (ActionDispatcher.notificationRetryCapacity() == 0
-                            || !SentinelLeadership.recheckFence(current))) {
+                    // Cross at most one high-water mark per tick. A tick that
+                    // resumed an extension still has its own spare page budget.
+                    if (range != startedIn || page + 1 == MAX_PAGES) {
+                        finishSweep();
                         return;
                     }
-                    long newest = includedNewArrivals || page + 1 == MAX_PAGES
-                            ? 0 : AlertEventRepository.latestPendingNotificationId();
+                    if (ActionDispatcher.notificationRetryCapacity() == 0
+                            || !SentinelLeadership.recheckFence(current)) {
+                        return;
+                    }
+                    long newest = AlertEventRepository.latestPendingNotificationId();
                     if (newest <= through) {
                         finishSweep();
                         return;
                     }
                     after = through;
                     through = newest;
-                    includedNewArrivals = true;
+                    range = range == Range.ORIGINAL ? Range.EXTENSION : Range.SPARE;
                 }
             }
         }
@@ -355,7 +361,7 @@ public class TriggerEvaluatorJob implements Job {
         private void finishSweep() {
             after = 0;
             through = 0;
-            includedNewArrivals = false;
+            range = Range.ORIGINAL;
         }
     }
 

@@ -588,21 +588,19 @@ final class MapperStatementMatrix {
                     List<List<Timestamp>> pages = new ArrayList<>();
                     List<Timestamp> expectedRows = java.util.stream.IntStream.rangeClosed(0, 4)
                             .mapToObj(second -> Timestamp.from(start.toInstant().plusSeconds(second))).toList();
-                    KnownFailure.SQL_SERVER_PAGING.check(database.vendor(), "listActivitySampleTimes paging", () -> {
-                        // Every page up to the first short one (at most ten), so the evidence is whole.
-                        for (int read = 0; read < 10; read++) {
-                            List<Timestamp> page = session.selectList("Sentinel.listActivitySampleTimes", query);
-                            pages.add(page);
-                            all.addAll(page);
-                            if (page.size() < 2) break;
-                            query.put("after", page.get(page.size() - 1));
-                        }
-                        // The pages themselves in every message, so a failure says what the database returned.
-                        assertEquals(List.of(2, 2, 1), pages.stream().map(List::size).toList(),
-                                database.vendor() + " timestamp page bound, pages " + pages);
-                        assertEquals(expectedRows, all, database.vendor()
-                                + " inclusive bounds, strict cursor and duplicate elimination, pages " + pages);
-                    }, () -> KnownFailure.isIssue77(pages, expectedRows, 2));
+                    // Every page up to the first short one (at most ten), so the evidence is whole.
+                    for (int read = 0; read < 10; read++) {
+                        List<Timestamp> page = session.selectList("Sentinel.listActivitySampleTimes", query);
+                        pages.add(page);
+                        all.addAll(page);
+                        if (page.size() < 2) break;
+                        query.put("after", page.get(page.size() - 1));
+                    }
+                    // The pages themselves in every message, so a failure says what the database returned.
+                    assertEquals(List.of(2, 2, 1), pages.stream().map(List::size).toList(),
+                            database.vendor() + " timestamp page bound, pages " + pages);
+                    assertEquals(expectedRows, all, database.vendor()
+                            + " inclusive bounds, strict cursor and duplicate elimination, pages " + pages);
                     MatrixEvidenceSupport.observation(database.vendor(), "activity-timestamp-pages", all);
                 } finally {
                     session.rollback();
