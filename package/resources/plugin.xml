@@ -8,7 +8,7 @@
     <pluginVersion>${project.version}</pluginVersion>
     <mirthVersion>${plugin.supported.mc.versions}</mirthVersion>
     <url>https://openintegrationengine.org</url>
-    <description>Zabbix-inspired monitoring and alerting for channel activity: inactivity, low-volume, anomaly-detection and connection-status monitors, with email, channel and SNS alert delivery.</description>
+    <description>Monitor channel activity and engine logs in the OIE Web Administrator. Route problems and one-off notifications through email, channels, SNS or webhooks.</description>
 
     <serverClasses>
         <string>org.openintegrationengine.plugins.sentinel.server.SentinelServicePlugin</string>

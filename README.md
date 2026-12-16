@@ -1,11 +1,11 @@
 # OIE Sentinel
 
-Release 1.2.2 is being prepared with engine compatibility limited to OIE **4.6.0 and 4.7.0**. Runtime validation on the final 4.7.0 release is pending; see the [release preparation notes](docs/oie-4.6-4.7-release.md).
+Sentinel 1.3.0 targets OIE **4.6.0 and 4.7.0**. See the [release notes](docs/releases/1.3.0.md) for Log monitors, database fixes and the schema upgrade from 1.2.2.
 
-Zabbix-inspired monitoring and alerting for [Open Integration Engine](https://openintegrationengine.org)
-channel activity — inactivity, low-volume, anomaly, connection-status, error-rate and queue-depth
-monitors, with email, channel (VM Router), AWS SNS and webhook alert delivery, storm control and
-escalation, and a dashboard embedded directly in the OIE Web Administrator.
+Sentinel monitors [Open Integration Engine](https://openintegrationengine.org) channels and
+engine logs. The Web Administrator dashboard shows open problems and one-off notifications.
+Actions deliver alerts by email, channel (VM Router), AWS SNS or webhook, with storm control
+and escalation for ongoing problems.
 
 No Swing desktop client, and no standalone web app either — the UI is built entirely against the
 `oie-web-client` plugin contract (`@oie/web-api`/`web-ui`/`web-shell`) and loads inside the main
@@ -435,10 +435,10 @@ leader's first collector tick records zero deltas rather than counting each chan
 total as one interval, so one tick of sampling is lost on failover by design. Leadership changes
 are logged at INFO, naming the node — the first thing to check during an HA incident.
 
-For a clustered upgrade to 1.2.1, stop Sentinel on every node before starting the updated plugin.
-All nodes must use the new version before monitoring resumes; a rolling mixed-version upgrade
-is not supported. Upgrades from 1.1.2 or earlier must also account for the encrypted webhook
-values introduced in 1.2.0. See the [upgrade procedure](docs/releases/1.2.1.md#upgrading).
+Upgrading from 1.2.2 to 1.3.0 migrates the database from schema 13 to 15.
+Stop Sentinel on every node and take a consistent backup before upgrading. Install the
+same archive everywhere before restarting. Mixed versions and plugin-only downgrades are
+unsupported. Follow the [upgrade and rollback procedure](docs/releases/1.3.0.md#upgrading).
 
 ## Install
 
@@ -553,10 +553,10 @@ oie-sentinel/
 
 ## Releasing
 
-See the [1.2.1 release notes](docs/releases/1.2.1.md), including the cluster upgrade and rollback instructions.
+See the [1.3.0 release notes](docs/releases/1.3.0.md), including the cluster upgrade and rollback instructions.
 
 ```bash
-git tag v1.2.1 && git push origin v1.2.1
+git tag v1.3.0 && git push origin v1.3.0
 ```
 
 The tag must match `oie.json`'s `version`. CI builds the bundle, stages a **draft** GitHub Release
