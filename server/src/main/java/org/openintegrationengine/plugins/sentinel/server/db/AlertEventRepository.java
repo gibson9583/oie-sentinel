@@ -117,11 +117,12 @@ public final class AlertEventRepository {
         }
     }
 
-    /** Replaces an open problem's details; a resolved row is left as it is. */
-    public static boolean updateAlertEventDetails(long id, String detailsJson) {
+    /** Updates the message and details together while the problem is open. */
+    public static boolean updateAlertEventDetails(long id, String message, String detailsJson) {
         try {
             Map<String, Object> params = new HashMap<>();
             params.put("id", id);
+            params.put("message", message);
             params.put("details_json", detailsJson);
             return SqlConfig.getInstance().getSqlSessionManager().update(stmt("updateAlertEventDetails"), params) == 1;
         } catch (Exception e) {

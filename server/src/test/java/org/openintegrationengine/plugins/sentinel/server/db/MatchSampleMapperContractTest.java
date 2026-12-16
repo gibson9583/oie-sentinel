@@ -268,9 +268,9 @@ class MatchSampleMapperContractTest {
     @ValueSource(strings = {"derby", "mysql", "oracle", "postgres", "sqlserver"})
     void detailsAreUpdatedOnlyOnAnOpenProblem(String vendor) throws Exception {
         BoundSql bound = mapper(vendor).getMappedStatement("Sentinel.updateAlertEventDetails").getBoundSql(new HashMap<>());
-        assertEquals("UPDATE sentinel_alert_event SET details_json = ? WHERE id = ? AND status = 'PROBLEM'",
+        assertEquals("UPDATE sentinel_alert_event SET message = ?, details_json = ? WHERE id = ? AND status = 'PROBLEM'",
                 normalized(bound), vendor);
-        assertEquals(List.of("details_json", "id"), properties(bound.getParameterMappings()), vendor);
+        assertEquals(List.of("message", "details_json", "id"), properties(bound.getParameterMappings()), vendor);
     }
 
     private static String afterFrom(String sql) {
