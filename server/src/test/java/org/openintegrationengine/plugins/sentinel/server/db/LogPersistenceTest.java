@@ -266,8 +266,10 @@ class LogPersistenceTest {
         resolved.setResolvedTime(NOW);
         AlertEventRepository.insertAlertEvent(resolved);
 
-        assertTrue(AlertEventRepository.updateAlertEventDetails(open.getId(), "{\"count\":9}"));
-        assertFalse(AlertEventRepository.updateAlertEventDetails(resolved.getId(), "{\"count\":9}"));
+        assertTrue(AlertEventRepository.updateAlertEventDetails(open.getId(), "latest", "{\"count\":9}"));
+        assertFalse(AlertEventRepository.updateAlertEventDetails(resolved.getId(), "latest", "{\"count\":9}"));
+        assertEquals("latest", AlertEventRepository.getAlertEvent(open.getId()).getMessage());
+        assertEquals("resolved", AlertEventRepository.getAlertEvent(resolved.getId()).getMessage());
         assertEquals("{\"count\":9}", AlertEventRepository.getAlertEvent(open.getId()).getDetailsJson());
         assertEquals("{\"count\":3}", AlertEventRepository.getAlertEvent(resolved.getId()).getDetailsJson());
     }
