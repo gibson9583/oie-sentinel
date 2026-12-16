@@ -73,8 +73,11 @@ class TriggerEvaluatorJobStartupGateTest {
         monitors = mockStatic(MonitorRepository.class);
         monitors.when(() -> MonitorRepository.getMonitor(anyInt())).thenReturn(monitor);
         alerts = mockStatic(AlertEventRepository.class);
-        alerts.when(AlertEventRepository::listPendingProblemAlertEvents).thenReturn(List.of(pending));
+        alerts.when(AlertEventRepository::latestPendingNotificationId).thenReturn(pending.getId());
+        alerts.when(() -> AlertEventRepository.listPendingNotificationAlertEvents(0, pending.getId(), 10))
+                .thenReturn(List.of(pending));
         dispatcher = mockStatic(ActionDispatcher.class);
+        dispatcher.when(ActionDispatcher::notificationRetryCapacity).thenReturn(10);
     }
 
     @AfterEach
@@ -96,6 +99,7 @@ class TriggerEvaluatorJobStartupGateTest {
         monitors.verify(() -> MonitorRepository.listMonitors(any(), any(), any(), any()), never());
         alerts.verify(AlertEventRepository::listPendingProblemAlertEvents, never());
         alerts.verify(AlertEventRepository::listPendingResolvedAlertEvents, never());
+        alerts.verify(AlertEventRepository::latestPendingNotificationId, never());
         dispatcher.verify(() -> ActionDispatcher.onAlertOpened(any(), any()), never());
     }
 

@@ -327,14 +327,14 @@ export function MonitorEditor({ monitor, monitors, channels, groups, tags, manag
                                 ))}
                             </select>
                             <div className="hint">
-                                {isLog
-                                    ? 'While the selected monitor has an open problem, '
-                                    : 'While the selected monitor has an open problem on the same channel, '}
-                                {notifies
-                                    ? 'this monitor\'s notifications are held back and never sent to actions. '
-                                        + 'They still appear in the Notifications tab.'
-                                    : 'this monitor\'s notifications are suppressed. Its open problems are '
-                                        + 'still tracked and become eligible when the dependency clears.'}
+                                {notifies ? (
+                                    <>If the selected monitor has an open problem at dispatch time, Sentinel
+                                        skips delivery to actions. The notification stays in the Notifications tab.</>
+                                ) : (
+                                    <>While the selected monitor has an open problem{isLog ? '' : ' on the same channel'},
+                                        this monitor’s notifications are suppressed. Its open problems are still
+                                        tracked and become eligible when the dependency clears.</>
+                                )}
                                 {isLog ? ' Only Log monitors are listed.' : ''}
                             </div>
                         </div>

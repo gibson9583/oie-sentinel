@@ -87,8 +87,8 @@ final class LogWindowCount {
         for (int i = 0; i < rows.size(); i++) {
             MatchSample row = rows.get(i);
             boolean newestOfNode = i + 1 == rows.size() || !rows.get(i + 1).nodeId().equals(row.nodeId());
-            if (newestOfNode && writtenAt(row) >= reporting && (end == null || row.sampleTime().isBefore(end))) {
-                end = row.sampleTime();
+            if (newestOfNode && writtenAt(row) >= reporting && (end == null || row.coverageTime().isBefore(end))) {
+                end = row.coverageTime();
             }
         }
         return end != null && end.isAfter(now) ? now : end;
@@ -155,10 +155,10 @@ final class LogWindowCount {
                     node = new LogWindowNodeCounts(row.nodeId(), LogCountRow.pairsAtMost(rows, i));
                     nodes.add(node);
                 }
-                long at = row.sampleTime().toEpochMilli();
+                long at = row.coverageTime().toEpochMilli();
                 LogCountRow stored = LogCountRow.read(row, node, counted, lastEnd);
                 long written = stored.writtenAt(row);
-                long since = previous == null ? start : floorSecond(previous.sampleTime().toEpochMilli());
+                long since = previous == null ? start : floorSecond(previous.coverageTime().toEpochMilli());
                 if (previous == null) {
                     uncovered.add(new long[] {start, ceilSecond(at) - 1}); // before the node's first row read
                 } else if (written - previousWritten > allowanceMillis) {
@@ -391,10 +391,14 @@ final class LogWindowCount {
             for (MatchSample row : rows) {
                 Instant reached = to.get(row.nodeId());
                 if (reached == null || reached.isBefore(windowEnd)) {
-                    to.put(row.nodeId(), row.sampleTime());
+                    to.put(row.nodeId(), row.coverageTime());
                 }
             }
             return to;
+        }
+
+        List<MatchSample> countRows() {
+            return rows;
         }
     }
 

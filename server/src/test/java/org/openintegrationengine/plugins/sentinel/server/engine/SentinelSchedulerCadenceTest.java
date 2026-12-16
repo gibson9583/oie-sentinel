@@ -102,7 +102,7 @@ class SentinelSchedulerCadenceTest {
                 var monitors = mockStatic(MonitorRepository.class);
                 var appender = mockStatic(LogEventAppender.class)) {
             instance.when(SentinelScheduler::getInstance).thenReturn(runtime);
-            stored.when(SettingsService::get).thenReturn(settings(10));
+            stored.when(SettingsService::readLogFlushSettings).thenReturn(settings(10));
             monitors.when(() -> MonitorRepository.listMonitors(any(), any(), any(), any())).thenReturn(List.of());
             appender.when(LogEventAppender::ensureAttached).thenReturn(false);
             new LogMatchFlushJob().execute(null);
@@ -130,7 +130,7 @@ class SentinelSchedulerCadenceTest {
                 var monitors = mockStatic(MonitorRepository.class);
                 var appender = mockStatic(LogEventAppender.class)) {
             instance.when(SentinelScheduler::getInstance).thenReturn(runtime);
-            stored.when(SettingsService::get).thenAnswer(call -> {
+            stored.when(SettingsService::readLogFlushSettings).thenAnswer(call -> {
                 if (reads.getAndIncrement() > 0) {
                     return settings(10);
                 }
@@ -144,6 +144,26 @@ class SentinelSchedulerCadenceTest {
         }
         assertEquals(10_000L, ((SimpleTrigger) triggers.get(flushTrigger)).getRepeatInterval(),
                 "the saved interval stays");
+    }
+
+    @Test
+    void anUnreadableCollectorIntervalLeavesTheLogFlushTriggerAlone() throws Exception {
+        TriggerKey flushTrigger = TriggerKey.triggerKey("logMatchFlushTrigger", "sentinel");
+        runtime.start(settings(10));
+        try (var instance = mockStatic(SentinelScheduler.class, CALLS_REAL_METHODS);
+                var stored = mockStatic(SettingsService.class);
+                var monitors = mockStatic(MonitorRepository.class);
+                var appender = mockStatic(LogEventAppender.class)) {
+            instance.when(SentinelScheduler::getInstance).thenReturn(runtime);
+            stored.when(SettingsService::readLogFlushSettings).thenReturn(settings(10))
+                    .thenThrow(new IllegalStateException("unavailable during the locked read"));
+            stored.when(SettingsService::get).thenReturn(settings(30));
+            monitors.when(() -> MonitorRepository.listMonitors(any(), any(), any(), any())).thenReturn(List.of());
+            appender.when(LogEventAppender::ensureAttached).thenReturn(false);
+            new LogMatchFlushJob().execute(null);
+        }
+        assertEquals(10_000L, ((SimpleTrigger) triggers.get(flushTrigger)).getRepeatInterval());
+        verify(quartz, never()).rescheduleJob(eq(flushTrigger), any());
     }
 
     /**

@@ -11,9 +11,12 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.when;
 
+import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.UUID;
@@ -42,10 +45,27 @@ import org.openintegrationengine.plugins.sentinel.shared.model.Severity;
 /**
  * An in-memory Derby schema built by the real migrator, behind the shipped
  * Derby mapper, with the engine's {@code SqlConfig} and
- * {@code ConfigurationController} replaced. Settings reads see the mock
- * controller, so a test sets them with {@link #setting(String, int)}.
+ * {@code ConfigurationController} replaced. {@link #setting(String, int)}
+ * provides a property both in Derby for Log evaluation and to the mock controller.
  */
 public final class LogMatchTestDatabase implements AutoCloseable {
+
+    private static final String CONFIGURATION_MAPPER = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+            <mapper namespace="Configuration">
+                <select id="selectFilteredPropertiesForCategory" parameterType="java.util.Map"
+                        resultType="com.mirth.connect.server.mybatis.KeyValuePair">
+                    SELECT NAME AS "key", VALUE AS "value"
+                    FROM CONFIGURATION
+                    WHERE CATEGORY = #{category}
+                    AND NAME IN
+                    <foreach item="item" index="index" collection="propertyKeys" open="(" separator="," close=")">
+                        #{item}
+                    </foreach>
+                </select>
+            </mapper>
+            """;
 
     private final String url;
     private final SqlSessionManager sessions;
@@ -62,12 +82,20 @@ public final class LogMatchTestDatabase implements AutoCloseable {
             migrator.setConnection(connection);
             migrator.setDatabaseType("derby");
             migrator.migrate();
+            try (var sql = connection.createStatement()) {
+                sql.execute("CREATE TABLE CONFIGURATION (CATEGORY VARCHAR(255) NOT NULL, NAME VARCHAR(255) NOT NULL, "
+                        + "VALUE VARCHAR(255), PRIMARY KEY (CATEGORY, NAME))");
+            }
         }
         Configuration mapping = new Configuration(new Environment("log-match", new JdbcTransactionFactory(),
                 new UnpooledDataSource("org.apache.derby.jdbc.EmbeddedDriver", url, null, null)));
         mapping.setJdbcTypeForNull(JdbcType.VARCHAR); // Engine SqlMapConfig.xml.
         try (InputStream in = getClass().getResourceAsStream("/mapper/derby-sqlmap.xml")) {
             new XMLMapperBuilder(in, mapping, "derby", mapping.getSqlFragments()).parse();
+        }
+        // The released engine keeps its mapper in the server distribution, outside the dependency jar.
+        try (InputStream in = new ByteArrayInputStream(CONFIGURATION_MAPPER.getBytes(StandardCharsets.UTF_8))) {
+            new XMLMapperBuilder(in, mapping, "engine-derby-configuration", mapping.getSqlFragments()).parse();
         }
         sessions = SqlSessionManager.newInstance(new SqlSessionFactoryBuilder().build(mapping));
         SqlConfig engine = mock(SqlConfig.class);
@@ -81,9 +109,32 @@ public final class LogMatchTestDatabase implements AutoCloseable {
         setting("collector.interval.seconds", seconds);
     }
 
-    /** Makes {@code SettingsService.get()} read this stored property, for example {@code retention.sample.days}. */
+    /** Stores a property for both the controller and the strict Log settings read. */
     public void setting(String key, int value) {
-        when(controller.getProperty(SentinelServletInterface.PLUGIN_POINT, key)).thenReturn(String.valueOf(value));
+        setting(key, String.valueOf(value));
+    }
+
+    public void setting(String key, String value) {
+        String group = SentinelServletInterface.PLUGIN_POINT;
+        when(controller.getProperty(group, key)).thenReturn(value);
+        try (Connection connection = connection();
+                PreparedStatement update = connection.prepareStatement(
+                        "UPDATE CONFIGURATION SET VALUE = ? WHERE CATEGORY = ? AND NAME = ?")) {
+            update.setString(1, value);
+            update.setString(2, group);
+            update.setString(3, key);
+            if (update.executeUpdate() == 0) {
+                try (PreparedStatement insert = connection.prepareStatement(
+                        "INSERT INTO CONFIGURATION (CATEGORY, NAME, VALUE) VALUES (?, ?, ?)")) {
+                    insert.setString(1, group);
+                    insert.setString(2, key);
+                    insert.setString(3, value);
+                    insert.executeUpdate();
+                }
+            }
+        } catch (SQLException failure) {
+            throw new AssertionError("Could not set test property " + key, failure);
+        }
     }
 
     /** Inserts an enabled LOG_EVENTS monitor and returns it with its id. */

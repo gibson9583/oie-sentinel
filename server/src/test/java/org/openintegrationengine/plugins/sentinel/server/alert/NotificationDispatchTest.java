@@ -252,7 +252,17 @@ class NotificationDispatchTest {
         problem.setSubjectType(SubjectType.SERVER);
         problem.setStatus(AlertStatus.PROBLEM);
         problem.setProblemPending(true);
-        alerts.when(AlertEventRepository::listPendingProblemAlertEvents).thenReturn(List.of(notification, problem));
+        AlertEvent resolved = new AlertEvent();
+        resolved.setId(83L);
+        resolved.setMonitorId(8);
+        resolved.setSubjectType(SubjectType.SERVER);
+        resolved.setStatus(AlertStatus.RESOLVED);
+        resolved.setResolutionPending(true);
+        alerts.when(AlertEventRepository::listPendingProblemAlertEvents).thenReturn(List.of(problem));
+        alerts.when(AlertEventRepository::listPendingResolvedAlertEvents).thenReturn(List.of(resolved));
+        alerts.when(AlertEventRepository::latestPendingNotificationId).thenReturn(EVENT_ID);
+        alerts.when(() -> AlertEventRepository.listPendingNotificationAlertEvents(0, EVENT_ID, 10))
+                .thenReturn(List.of(notification));
         ConfigurationController started = Mockito.mock(ConfigurationController.class);
         Mockito.when(started.getStatus(false)).thenReturn(ConfigurationController.STATUS_OK);
         try (MockedStatic<MonitorRepository> monitors = Mockito.mockStatic(MonitorRepository.class);
@@ -260,8 +270,17 @@ class NotificationDispatchTest {
                 MockedStatic<ConfigurationController> engine = Mockito.mockStatic(ConfigurationController.class)) {
             monitors.when(() -> MonitorRepository.getMonitor(8)).thenReturn(logMonitor());
             engine.when(ConfigurationController::getInstance).thenReturn(started);
+            dispatcher.when(ActionDispatcher::notificationRetryCapacity).thenReturn(10);
+            List<String> order = new ArrayList<>();
+            dispatcher.when(() -> ActionDispatcher.onRepeatCheck(eq(problem), any()))
+                    .thenAnswer(call -> order.add("problem"));
+            dispatcher.when(() -> ActionDispatcher.onAlertResolved(eq(resolved), any()))
+                    .thenAnswer(call -> order.add("resolution"));
+            dispatcher.when(() -> ActionDispatcher.onAlertOpened(eq(notification), any()))
+                    .thenAnswer(call -> order.add("notification"));
 
             new TriggerEvaluatorJob().execute(null);
+            assertEquals(List.of("problem", "resolution", "notification"), order);
 
             ArgumentCaptor<AlertPayload> payload = ArgumentCaptor.forClass(AlertPayload.class);
             dispatcher.verify(() -> ActionDispatcher.onAlertOpened(eq(notification), payload.capture()));

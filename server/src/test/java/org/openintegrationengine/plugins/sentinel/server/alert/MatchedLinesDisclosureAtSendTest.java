@@ -5,12 +5,16 @@
  */
 package org.openintegrationengine.plugins.sentinel.server.alert;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mockStatic;
 
 import java.lang.reflect.Field;
@@ -26,11 +30,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
 import org.openintegrationengine.plugins.sentinel.server.db.AlertEventRepository;
+import org.openintegrationengine.plugins.sentinel.server.db.LeaseFence;
 import org.openintegrationengine.plugins.sentinel.server.db.MonitorRepository;
+import org.openintegrationengine.plugins.sentinel.server.engine.SentinelLeadership;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
 import org.openintegrationengine.plugins.sentinel.shared.model.Action;
 import org.openintegrationengine.plugins.sentinel.shared.model.ActionType;
@@ -53,6 +60,10 @@ class MatchedLinesDisclosureAtSendTest {
 
     private final AtomicReference<Monitor> stored = new AtomicReference<>();
     private final AtomicBoolean lookupFails = new AtomicBoolean();
+    private final AtomicBoolean fenceReadFails = new AtomicBoolean();
+    private final AtomicReference<LeaseFence> currentFence = new AtomicReference<>(LeaseFence.unmanaged());
+    private final AtomicReference<LeaseFence> checkedFence = new AtomicReference<>();
+    private final AtomicReference<Runnable> duringLookup = new AtomicReference<>(() -> { });
     private final AtomicReference<AlertPayload> sent = new AtomicReference<>();
     private ThreadPoolExecutor executor;
     private Field field;
@@ -76,12 +87,23 @@ class MatchedLinesDisclosureAtSendTest {
         executor = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS, new SynchronousQueue<>(),
                 task -> new Thread(() -> {
                     try (MockedStatic<MonitorRepository> monitors = mockStatic(MonitorRepository.class);
-                            MockedStatic<AlertEventRepository> events = mockStatic(AlertEventRepository.class)) {
+                            MockedStatic<AlertEventRepository> events = mockStatic(AlertEventRepository.class);
+                            MockedStatic<SentinelLeadership> leadership = mockStatic(SentinelLeadership.class,
+                                    CALLS_REAL_METHODS)) {
                         monitors.when(() -> MonitorRepository.getMonitor(8)).thenAnswer(call -> {
                             if (lookupFails.get()) {
                                 throw new IllegalStateException("database unavailable");
                             }
+                            duringLookup.get().run();
                             return stored.get();
+                        });
+                        leadership.when(() -> SentinelLeadership.recheckFence(any(LeaseFence.class))).thenAnswer(call -> {
+                            LeaseFence fence = call.getArgument(0);
+                            checkedFence.set(fence);
+                            if (fenceReadFails.get()) {
+                                throw new IllegalStateException("lease read unavailable");
+                            }
+                            return currentFence.get().equals(fence);
                         });
                         events.when(() -> AlertEventRepository.listRecentAlertEvents(anyInt())).thenReturn(List.of());
                         task.run();
@@ -142,6 +164,62 @@ class MatchedLinesDisclosureAtSendTest {
         }
         assertInstanceOf(ActionDispatcher.DispatchDeferredException.class, failure);
         assertNull(sent.get(), "nothing reached the transport");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"individual,true", "individual,false", "rollup,true"})
+    void aLeaseChangeDuringDisclosureDefersTheFormerLeadersTransport(String shape, boolean includeMatches)
+            throws Exception {
+        LeaseFence origin = new LeaseFence("sentinel", "node-a", 7L);
+        LeaseFence successor = new LeaseFence("sentinel", "node-b", 8L);
+        currentFence.set(origin);
+        stored.set(monitor(includeMatches));
+        AtomicBoolean authorized = new AtomicBoolean();
+        duringLookup.set(() -> {
+            if (authorized.get()) {
+                currentFence.set(successor);
+            }
+        });
+
+        ThreadLocal<LeaseFence> callerFence = dispatcherFence();
+        callerFence.set(origin);
+        try {
+            var deferred = assertThrows(ActionDispatcher.DispatchDeferredException.class, () -> send(payload(shape), () -> {
+                assertEquals(origin, currentFence.get(), "the action's authorization precedes the disclosure");
+                authorized.set(true);
+            }));
+            assertTrue(deferred.getMessage().contains("Leadership changed"));
+            assertEquals(successor, currentFence.get());
+            assertEquals(origin, checkedFence.get(), "the transport must recheck its original lease");
+            assertNull(sent.get(), "the former leader never enters the transport");
+        } finally {
+            callerFence.remove();
+        }
+    }
+
+    @Test
+    void aFailedFenceReadAfterDisclosureDefersTheSend() {
+        var deferred = assertThrows(ActionDispatcher.DispatchDeferredException.class,
+                () -> send(payload("individual"), () -> fenceReadFails.set(true)));
+        assertInstanceOf(IllegalStateException.class, deferred.getCause());
+        assertNull(sent.get());
+    }
+
+    @Test
+    void aChannelPayloadSkipsTheDisclosureFenceCheck() throws Exception {
+        AlertPayload channel = new AlertPayload(51L, 8, "Channel monitor", MonitorType.INACTIVITY,
+                "channel-a", "Channel A", null, Severity.HIGH, "PROBLEM", "channel alert",
+                event.getOpenedTime(), event.getDetailsJson());
+        send(channel, () -> fenceReadFails.set(true));
+        assertNotNull(sent.get());
+        assertNull(checkedFence.get());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ThreadLocal<LeaseFence> dispatcherFence() throws ReflectiveOperationException {
+        Field fence = ActionDispatcher.class.getDeclaredField("dispatchFence");
+        fence.setAccessible(true);
+        return (ThreadLocal<LeaseFence>) fence.get(null);
     }
 
     private AlertPayload payload(String shape) {

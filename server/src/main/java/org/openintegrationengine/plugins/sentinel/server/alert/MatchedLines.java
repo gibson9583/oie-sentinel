@@ -91,6 +91,11 @@ public final class MatchedLines {
         return valueJson;
     }
 
+    static boolean needsDisclosureLookup(AlertPayload payload) {
+        return payload != null && payload.subject() != null && payload.subject().isServer()
+                && payload.getValueJson() != null && payload.getValueJson().contains("\"" + KEY + "\"");
+    }
+
     /**
      * The payload with its matched lines only if its monitor includes them
      * now. A payload is built before it waits for a dispatch worker and a
@@ -101,10 +106,6 @@ public final class MatchedLines {
      *         defers the send rather than guess
      */
     static AlertPayload disclosedNow(AlertPayload payload) {
-        if (payload == null || payload.subject() == null || !payload.subject().isServer()
-                || payload.getValueJson() == null || !payload.getValueJson().contains("\"" + KEY + "\"")) {
-            return payload;
-        }
         Monitor monitor = MonitorRepository.getMonitor(payload.getMonitorId());
         return payload.withValueJson(visibleValue(payload.subject(), payload.getValueJson(), monitor));
     }

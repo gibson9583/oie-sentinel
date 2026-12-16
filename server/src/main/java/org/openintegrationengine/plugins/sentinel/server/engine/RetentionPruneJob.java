@@ -87,7 +87,7 @@ public class RetentionPruneJob implements Job {
             return;
         }
         try {
-            SentinelSettings settings = SettingsService.get();
+            SentinelSettings settings = SettingsService.readRetentionSettings();
             Instant now = Instant.now();
 
             Instant sampleCutoff = now.minus(Duration.ofDays(settings.getSampleRetentionDays()));

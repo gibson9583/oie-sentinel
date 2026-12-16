@@ -104,7 +104,7 @@ class LogWindowSimulationTest {
                 MockedStatic<MatchSampleRepository> samples = mockStatic(MatchSampleRepository.class)) {
             monitors.when(() -> MonitorRepository.listMonitors(null, MonitorType.LOG_EVENTS, Boolean.TRUE, null))
                     .thenAnswer(call -> current.watches.stream().map(watch -> watch.monitor).toList());
-            settings.when(SettingsService::get).thenAnswer(call -> current.settings);
+            settings.when(SettingsService::readLogFlushSettings).thenAnswer(call -> current.settings);
             appender.when(LogEventAppender::ensureAttached).thenAnswer(call -> current.putBack());
             samples.when(() -> MatchSampleRepository.insertSamples(any())).thenAnswer(call -> {
                 current.written(call.getArgument(0));
@@ -160,7 +160,7 @@ class LogWindowSimulationTest {
             LogWindowLedger.Row newest = w.ledger.newestSince(saved, now);
             boolean reporting = newest != null && newest.writtenAt() >= now - allowance * 1000;
             long covered = reporting
-                    ? Math.floorDiv(Math.min(newest.sample().sampleTime().toEpochMilli(), now), 1000L) : 0;
+                    ? Math.floorDiv(Math.min(newest.sample().coverageTime().toEpochMilli(), now), 1000L) : 0;
             long last = Math.max(lastEnd == null ? first : lastEnd, first);
             boolean nothingNew = !reporting || covered <= last;
             String at = s.description + ", monitor " + w.monitor.getId() + ", evaluation at +" + (now - START) + " ms";
@@ -314,7 +314,7 @@ class LogWindowSimulationTest {
             StringBuilder text = new StringBuilder("Rows (time, visible, lines):");
             for (int r = (int) Math.max(0, row - 3); r < Math.min(ledger.rows.size(), row + 4); r++) {
                 LogWindowLedger.Row near = ledger.rows.get(r);
-                text.append(r == row ? " *[" : " [").append(near.sample().sampleTime().toEpochMilli() - START)
+                text.append(r == row ? " *[" : " [").append(near.sample().coverageTime().toEpochMilli() - START)
                         .append(", ").append(near.visibleAt() - START).append(", ").append(near.lines().size())
                         .append(']');
             }

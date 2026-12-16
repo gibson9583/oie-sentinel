@@ -92,7 +92,7 @@ function Row({ label, children }) {
  * One notification: details, matches and the actions it was sent to. With a
  * matchesNote, the matches are not shown and the note says why.
  */
-function NotificationBody({ event, detail, label, matchesNote }) {
+function NotificationBody({ event, detail, label, matchesNote, dispatchNote }) {
     const ev = event || {};
     const d = detail || {};
     const typeMeta = MONITOR_TYPE_META[d.monitorType];
@@ -129,7 +129,9 @@ function NotificationBody({ event, detail, label, matchesNote }) {
             <div className="panel">
                 <div className="panel-header">Action Dispatches</div>
                 <div className="panel-body">
-                    {dispatches.length === 0 ? (
+                    {dispatchNote ? (
+                        <div className="sn-hint">{dispatchNote}</div>
+                    ) : dispatches.length === 0 ? (
                         <div className="sn-empty">No actions were dispatched for this notification.</div>
                     ) : (
                         <table className="dt">
@@ -159,18 +161,21 @@ function NotificationDetail({ item, label, onBack }) {
     const detail = useApi(() => getProblem(item.id), [item.id]);
     // Re-read every 30 seconds, as the Problems detail does, so access changes show up here too.
     React.useEffect(() => {
-        const id = setInterval(() => { if (viewIsActive()) detail.refresh(); }, POLL_MS);
+        const id = setInterval(() => { if (viewIsActive()) detail.refreshIfIdle(); }, POLL_MS);
         return () => clearInterval(id);
-    }, [detail.refresh]);
-    const loaded = detail.data && detail.data.event && !detail.error ? detail.data.event : null;
-    const ev = (detail.data && detail.data.event) || item;
+    }, [detail.refreshIfIdle]);
+    const d = detail.data?.event?.id === item.id ? detail.data : null;
+    const loaded = d && !detail.error;
+    const ev = (d && d.event) || item;
     // Matched lines come only from a successful current read, which applies the
     // access and include-matches rules now; the list row may predate a change to either.
     const matchesNote = loaded ? null
-        : detail.error ? (detail.data
+        : detail.error ? (d
             ? 'Matched lines are not shown because the notification could not be refreshed.'
             : 'Matched lines are not shown because the notification could not be loaded.')
             : 'Loading matched lines…';
+    const dispatchNote = loaded ? null
+        : detail.error ? 'Dispatch history is unavailable.' : 'Loading dispatch history…';
     return (
         <div className="sn-notification-detail">
             <div className="flex items-center gap-2 mb-3">
@@ -187,7 +192,8 @@ function NotificationDetail({ item, label, onBack }) {
                         onClick={detail.refresh}>Retry</button>
                 </div>
             ) : null}
-            <NotificationBody event={ev} detail={detail.data} label={label} matchesNote={matchesNote} />
+            <NotificationBody event={ev} detail={d} label={label} matchesNote={matchesNote}
+                dispatchNote={dispatchNote} />
         </div>
     );
 }
@@ -202,6 +208,10 @@ export function NotificationsPage() {
         { discardDataOnError: true });
     const monitorsApi = useApi(listMonitors, []);
     const channelsApi = useApi(getCoreChannels, []);
+    const refresh = () => {
+        list.reload();
+        if (monitorsApi.error) monitorsApi.reload();
+    };
 
     const monitors = (Array.isArray(monitorsApi.data) ? monitorsApi.data : [])
         .filter((m) => monitorKind(m.monitorType) !== 'CHANNEL');
@@ -228,12 +238,13 @@ export function NotificationsPage() {
     return (
         <div className="sn-notifications">
             {selected ? (
-                <NotificationDetail item={selected} label={labelOf(selected, channelNames)}
+                <NotificationDetail key={selected.id} item={selected} label={labelOf(selected, channelNames)}
                     onBack={() => setSelected(null)} />
             ) : null}
             <div style={{ display: selected ? 'none' : undefined }}>
                 <div className="sn-filterbar">
-                    <select aria-label="Monitor" value={filters.monitorId} onChange={(e) => set('monitorId', e.target.value)}>
+                    <select aria-label="Monitor" value={filters.monitorId} disabled={monitorsApi.loading || !!monitorsApi.error}
+                        onChange={(e) => set('monitorId', e.target.value)}>
                         <option value="">All monitors</option>
                         {monitors.map((m) => <option key={m.id} value={String(m.id)}>{m.name}</option>)}
                     </select>
@@ -246,10 +257,18 @@ export function NotificationsPage() {
                         Clear
                     </button>
                     <span style={{ flex: 1 }} />
-                    <button type="button" className="btn btn-sm" onClick={list.reload} disabled={list.loading}>
+                    <button type="button" className="btn btn-sm" onClick={refresh} disabled={list.loading}>
                         {list.loading ? 'Refreshing…' : 'Refresh'}
                     </button>
                 </div>
+                {monitorsApi.error ? (
+                    <div className="sn-hint mb-3" role="status">
+                        <span className="text-err">Could not load the monitor filter.</span>{' '}
+                        {monitorsApi.error}{' '}
+                        <button type="button" className="btn btn-sm" aria-label="Retry loading the monitor filter"
+                            onClick={monitorsApi.reload}>Retry</button>
+                    </div>
+                ) : null}
                 {list.error ? (
                     <div className="panel mb-3"><div className="panel-body">
                         <span className="text-err">Could not load notifications.</span>{' '}

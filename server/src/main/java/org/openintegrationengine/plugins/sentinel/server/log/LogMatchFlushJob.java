@@ -97,9 +97,8 @@ public class LogMatchFlushJob implements Job {
 
     /** @param clock when the flush happens, for tests that play time out */
     static void flush(LogPipeline pipeline, String nodeId, Supplier<Instant> clock) {
-        // Read before the monitors: a monitor saved after they were listed is
-        // counted under its old definition until the next flush, and this
-        // flush's rows, stamped before that save, never count under the new one.
+        // Take a conservative coverage time before reading the database.
+        // Counters and rows use the monitor definitions returned by the read.
         Instant now = clock.get();
         try {
             if (LogEventAppender.ensureAttached()) {
@@ -124,13 +123,22 @@ public class LogMatchFlushJob implements Job {
         pipeline.refresh(monitors, clock.get().toEpochMilli());
         // A save resizes and reschedules only the node that served it; every node
         // applies the stored queue capacity and collector interval here.
-        SentinelSettings settings = SettingsService.get();
-        int capacity = settings.getLogQueueCapacity();
-        if (capacity != pipeline.queue().capacity()) {
-            pipeline.resize(capacity);
+        SentinelSettings settings = null;
+        try {
+            settings = SettingsService.readLogFlushSettings();
+        } catch (RuntimeException unavailable) {
+            log.warn("Could not read Sentinel's Log flush settings; using the live queue capacity and cadence",
+                    unavailable);
         }
-        // Read again under the scheduler's lock, so a save in between isn't undone.
-        SentinelScheduler.getInstance().followLogFlushInterval(() -> SettingsService.get().getCollectorIntervalSeconds());
+        if (settings != null) {
+            int capacity = settings.getLogQueueCapacity();
+            if (capacity != pipeline.queue().capacity()) {
+                pipeline.resize(capacity);
+            }
+            // Read again under the scheduler's lock, so a save in between isn't undone.
+            SentinelScheduler.getInstance().followLogFlushInterval(
+                    () -> SettingsService.readLogFlushSettings().getCollectorIntervalSeconds());
+        }
 
         String notCounting = pipeline.notCountingReason();
         if (!Objects.equals(notCounting, lastNotCounting)) {
@@ -173,8 +181,8 @@ public class LogMatchFlushJob implements Job {
 
     /**
      * A monitor's row time: where counting has reached, but never before the
-     * save of the definition it counts. The evaluator leaves out rows from
-     * before the save, and the counter counts no line logged before it, so a
+     * save of the definition it counts. The evaluator starts its read at
+     * the save, and the counter counts no line logged before it, so a
      * row written within a second of the save (the next run straight after
      * an overrun) would otherwise hide lines logged since.
      */
@@ -212,10 +220,23 @@ public class LogMatchFlushJob implements Job {
                     ? now.toEpochMilli() : null;
             // The drain's moment, for an incomplete row and for one without per-second counts.
             Long drainedAt = complete && value.complete() && value.seconds() != null ? null : until;
-            samples.add(new MatchSample(null, nodeId, entry.getKey(), null, stamp, value.count(),
+            // A long flush can drain matches well ahead of its original timestamp. Index
+            // the row by its latest counted second so lookback reads still find those lines.
+            // The original timestamp remains the coverage boundary.
+            Instant lookup = stamp;
+            if (value.seconds() != null && !value.seconds().isEmpty()) {
+                long latest = Math.min(value.seconds().lastKey(), Math.floorDiv(until, 1000L));
+                if (latest > stamp.plusMillis(LogPipeline.APPENDER_MARGIN_MILLIS).getEpochSecond()) {
+                    lookup = Instant.ofEpochSecond(latest);
+                }
+            }
+            Instant coveredThrough = lookup.equals(stamp) ? null : stamp;
+            String definition = monitor == null ? null : LogEventsConfig.definitionKey(monitor);
+            samples.add(new MatchSample(null, nodeId, entry.getKey(), null, lookup, value.count(),
                     value.samples().isEmpty() ? null : samplesJson(value.samples(), nodeId),
                     complete && value.complete(),
-                    secondCountsJson(value.seconds(), drainedAt, written)));
+                    secondCountsJson(value.seconds(), drainedAt, written, coveredThrough, definition), coveredThrough,
+                    definition));
             LogEventsConfig config = monitor == null ? null
                     : LogEventsConfig.lenient(monitor.getId(), monitor.getConfigJson());
             if (config != null && config.notifiesEachOccurrence()) {
@@ -275,10 +296,22 @@ public class LogMatchFlushJob implements Job {
      * behind its write: when it was written, in epoch milliseconds.
      */
     static String secondCountsJson(SortedMap<Long, Long> seconds, Long until, Long written) {
-        if ((seconds == null || seconds.isEmpty()) && until == null && written == null) {
+        return secondCountsJson(seconds, until, written, null, null);
+    }
+
+    private static String secondCountsJson(SortedMap<Long, Long> seconds, Long until, Long written,
+            Instant coveredThrough, String definition) {
+        if ((seconds == null || seconds.isEmpty()) && until == null && written == null && definition == null) {
             return null;
         }
         ObjectNode counts = Json.mapper().createObjectNode();
+        // Keep metadata first so the repository can read it without traversing the counts.
+        if (definition != null) {
+            counts.put(MatchSample.DEFINITION, definition);
+        }
+        if (coveredThrough != null) {
+            counts.put(MatchSample.COVERED_THROUGH, coveredThrough.toString());
+        }
         if (seconds != null) {
             seconds.forEach((second, count) -> counts.put(String.valueOf(second), count));
         }

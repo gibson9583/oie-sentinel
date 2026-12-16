@@ -32,12 +32,29 @@ test('a detail that fails to load shows the error and none of the list\'s matche
     const failed = textOf(renderDetail({ data: null, error: 'HTTP 404 Not Found', loading: false }));
     assert.ok(failed.includes('Could not load the notification.'), failed);
     assert.ok(failed.includes('HTTP 404 Not Found'), failed);
+    assert.match(failed, /Dispatch history is unavailable/);
+    assert.doesNotMatch(failed, /No actions were dispatched/);
     assert.equal(failed.includes(LINE), false, failed);
 
     const loading = textOf(renderDetail({ data: null, error: null, loading: true }));
+    assert.match(loading, /Loading dispatch history/);
+    assert.doesNotMatch(loading, /No actions were dispatched/);
     assert.equal(loading.includes(LINE), false, 'nor while the detail is still loading');
 
     const loaded = textOf(renderDetail({ data: { event: note, monitorType: 'LOG_EVENTS', dispatches: [] },
         error: null, loading: false }));
+    assert.match(loaded, /No actions were dispatched/);
     assert.ok(loaded.includes(LINE), 'the detail\'s own matched lines are shown');
+});
+
+test('a failed refresh hides the last dispatch result until a successful retry', () => {
+    const data = { event: note, monitorType: 'LOG_EVENTS',
+        dispatches: [{ id: 1, actionId: 48, success: true, dispatchTime: note.openedTime }] };
+    const failed = textOf(renderDetail({ data, error: 'HTTP 503', loading: false }));
+    assert.match(failed, /Dispatch history is unavailable/);
+    assert.doesNotMatch(failed, /#48|No actions were dispatched/);
+    const recovered = textOf(renderDetail({ data, error: null, loading: false }));
+    assert.match(recovered, /#48/);
+    assert.match(recovered, /Sent/);
+    assert.doesNotMatch(recovered, /Dispatch history is unavailable/);
 });

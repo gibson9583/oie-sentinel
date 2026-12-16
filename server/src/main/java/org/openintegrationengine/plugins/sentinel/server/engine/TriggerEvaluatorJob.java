@@ -13,6 +13,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import org.quartz.DisallowConcurrentExecution;
 import org.quartz.Job;
@@ -40,10 +41,10 @@ import org.openintegrationengine.plugins.sentinel.server.evaluate.LogLateCounts;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.InactivityEvaluator;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.LowVolumeEvaluator;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.QueueDepthEvaluator;
+import org.openintegrationengine.plugins.sentinel.server.log.LogMatchCounter;
 import org.openintegrationengine.plugins.sentinel.server.log.LogNotifications;
 import org.openintegrationengine.plugins.sentinel.server.service.SettingsService;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertEvent;
-import org.openintegrationengine.plugins.sentinel.shared.model.AlertKind;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertStatus;
 import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
 import org.openintegrationengine.plugins.sentinel.shared.model.MonitorKind;
@@ -108,6 +109,7 @@ import org.openintegrationengine.plugins.sentinel.shared.model.TriggerStatus;
 public class TriggerEvaluatorJob implements Job {
 
     private static final Logger log = LoggerFactory.getLogger(TriggerEvaluatorJob.class);
+    private static final PendingNotificationRetries notificationRetries = new PendingNotificationRetries();
 
     /**
      * Message used when a problem is auto-resolved because its channel left
@@ -204,9 +206,7 @@ public class TriggerEvaluatorJob implements Job {
      */
     private static void runTick(Instant now, LeaseFence fence) {
         List<Monitor> monitors = MonitorRepository.listMonitors(null, null, Boolean.TRUE, null);
-        // Every Log monitor's window reads the same settings; read them once a tick.
-        SentinelSettings settings = monitors.stream().anyMatch(TriggerEvaluatorJob::isLog)
-                ? SettingsService.get() : null;
+        Supplier<SentinelSettings> settings = new TickLogWindowSettings();
 
         for (Monitor monitor : orderByDependency(monitors)) {
             if (!SentinelLeadership.recheckFence(fence)) return;
@@ -221,7 +221,11 @@ public class TriggerEvaluatorJob implements Job {
         }
 
         retryPendingProblems(fence);
+        if (!SentinelLeadership.recheckFence(fence)) {
+            return;
+        }
         retryPendingResolutions(fence);
+        retryPendingNotifications(fence);
         CollectorState.getInstance().recordEvaluatorRun(now);
     }
 
@@ -238,9 +242,7 @@ public class TriggerEvaluatorJob implements Job {
             }
             try {
                 Monitor monitor = MonitorRepository.getMonitor(event.getMonitorId());
-                if (event.getKind() == AlertKind.NOTIFICATION) {
-                    ActionDispatcher.onAlertOpened(event, AlertPayload.of(event, monitor, LogNotifications.EVENT_TYPE));
-                } else if (event.getStatus() == AlertStatus.PROBLEM) {
+                if (event.getStatus() == AlertStatus.PROBLEM) {
                     ActionDispatcher.onRepeatCheck(
                             event, AlertPayload.of(event, monitor, "PROBLEM"));
                 }
@@ -272,6 +274,88 @@ public class TriggerEvaluatorJob implements Job {
                 log.error("Failed to enqueue pending resolution for alert event {}",
                         event.getId(), t);
             }
+        }
+    }
+
+    private static void retryPendingNotifications(LeaseFence fence) {
+        try {
+            notificationRetries.retry(fence);
+        } catch (RuntimeException failure) {
+            log.error("Failed to read pending notifications", failure);
+        }
+    }
+
+    /**
+     * Pages the high-volume notification outbox after ordinary alert work is
+     * queued. A sweep walks a fixed ID range so held rows cannot trap the
+     * cursor at the oldest page or wait forever behind new arrivals.
+     */
+    static final class PendingNotificationRetries {
+        // Two default producer flushes per page. Fast workers can free room
+        // for follow-up pages, but one evaluator tick still has a fixed cap.
+        private static final int PAGE_SIZE = 2 * (LogMatchCounter.MAX_OCCURRENCES + 1);
+        private static final int MAX_PAGES = 4;
+        private LeaseFence fence;
+        private long after;
+        private long through;
+        private boolean includedNewArrivals;
+
+        synchronized void retry(LeaseFence current) {
+            if (!current.equals(fence)) {
+                fence = current;
+                finishSweep();
+            }
+            for (int page = 0; page < MAX_PAGES; page++) {
+                int limit = Math.min(PAGE_SIZE, ActionDispatcher.notificationRetryCapacity());
+                if (limit == 0 || !SentinelLeadership.recheckFence(current)) {
+                    return;
+                }
+                if (through == 0) {
+                    through = AlertEventRepository.latestPendingNotificationId();
+                    if (through == 0) {
+                        return;
+                    }
+                }
+                List<AlertEvent> events = AlertEventRepository.listPendingNotificationAlertEvents(after, through, limit);
+                for (AlertEvent event : events) {
+                    if (ActionDispatcher.notificationRetryCapacity() == 0 || !SentinelLeadership.recheckFence(current)) {
+                        return;
+                    }
+                    try {
+                        Monitor monitor = MonitorRepository.getMonitor(event.getMonitorId());
+                        ActionDispatcher.onAlertOpened(event, AlertPayload.of(event, monitor, LogNotifications.EVENT_TYPE));
+                    } catch (VirtualMachineError fatal) {
+                        throw fatal;
+                    } catch (Throwable failure) {
+                        log.error("Failed to enqueue pending notification for alert event {}", event.getId(), failure);
+                    }
+                    after = event.getId();
+                }
+                if (events.size() < limit || after == through) {
+                    // Spend spare capacity on arrivals beyond this sweep once.
+                    // The disjoint ranges prevent retries of the same row in this tick.
+                    if (!includedNewArrivals && page + 1 < MAX_PAGES
+                            && (ActionDispatcher.notificationRetryCapacity() == 0
+                            || !SentinelLeadership.recheckFence(current))) {
+                        return;
+                    }
+                    long newest = includedNewArrivals || page + 1 == MAX_PAGES
+                            ? 0 : AlertEventRepository.latestPendingNotificationId();
+                    if (newest <= through) {
+                        finishSweep();
+                        return;
+                    }
+                    after = through;
+                    through = newest;
+                    includedNewArrivals = true;
+                }
+            }
+        }
+
+        private void finishSweep() {
+            after = 0;
+            through = 0;
+            includedNewArrivals = false;
         }
     }
 
@@ -348,20 +432,36 @@ public class TriggerEvaluatorJob implements Job {
      * grants {@link #applyOutcome} no authority to resolve an open alert.</p>
      */
     static void evaluateMonitor(Monitor monitor, Instant now) {
-        evaluateMonitor(monitor, now, SentinelLeadership.captureFence(), null);
+        evaluateMonitor(monitor, now, SentinelLeadership.captureFence(), new TickLogWindowSettings());
     }
 
-    private static boolean isLog(Monitor monitor) {
-        return monitor.getMonitorType() != null && monitor.getMonitorType().kind() == MonitorKind.LOG;
+    /** Shares one read, including a failed read, among the Log windows in an evaluator tick. */
+    private static final class TickLogWindowSettings implements Supplier<SentinelSettings> {
+        private boolean read;
+        private SentinelSettings settings;
+
+        @Override
+        public SentinelSettings get() {
+            if (!read) {
+                read = true;
+                try {
+                    settings = SettingsService.readLogWindowSettings();
+                } catch (RuntimeException unavailable) {
+                    log.warn("Could not read Sentinel's Log window settings; skipping window evaluation this tick",
+                            unavailable);
+                }
+            }
+            return settings;
+        }
     }
 
-    /** @param settings the tick's settings for a Log monitor, or {@code null} to read them */
-    private static void evaluateMonitor(Monitor monitor, Instant now, LeaseFence fence, SentinelSettings settings) {
+    private static void evaluateMonitor(Monitor monitor, Instant now, LeaseFence fence,
+            Supplier<SentinelSettings> settings) {
         // A Log monitor has one subject and no channel scope; the sweep then
         // closes only rows of the wrong kind.
         if (monitor.getMonitorType().kind() == MonitorKind.LOG) {
             if (!SentinelLeadership.holdsFence(fence)) return;
-            LogMonitorEvaluation.evaluate(monitor, now, fence, settings != null ? settings : SettingsService.get());
+            LogMonitorEvaluation.evaluate(monitor, now, fence, settings);
             autoResolveDepartedTriggers(monitor, Set.of(), null, Map.of(), now, fence);
             return;
         }

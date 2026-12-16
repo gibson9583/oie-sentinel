@@ -20,6 +20,7 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -29,6 +30,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -38,6 +40,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.mirth.connect.server.controllers.ConfigurationController;
 
 import org.openintegrationengine.plugins.sentinel.server.alert.ActionDispatcher;
 import org.openintegrationengine.plugins.sentinel.server.alert.AlertPayload;
@@ -52,10 +55,12 @@ import org.openintegrationengine.plugins.sentinel.server.db.TriggerStateReposito
 import org.openintegrationengine.plugins.sentinel.server.evaluate.EvaluationOutcome;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.LogEventsEvaluator;
 import org.openintegrationengine.plugins.sentinel.server.log.LogMatchTestDatabase;
+import org.openintegrationengine.plugins.sentinel.server.log.LogNotifications;
 import org.openintegrationengine.plugins.sentinel.server.service.ProblemService;
 import org.openintegrationengine.plugins.sentinel.server.service.SentinelAuditLog;
 import org.openintegrationengine.plugins.sentinel.server.service.SettingsService;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
+import org.openintegrationengine.plugins.sentinel.shared.SentinelServletInterface;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertEvent;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertKind;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertStatus;
@@ -63,6 +68,7 @@ import org.openintegrationengine.plugins.sentinel.shared.model.MaintenanceWindow
 import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
 import org.openintegrationengine.plugins.sentinel.shared.model.MonitorType;
 import org.openintegrationengine.plugins.sentinel.shared.model.ScopeType;
+import org.openintegrationengine.plugins.sentinel.shared.model.SentinelSettings;
 import org.openintegrationengine.plugins.sentinel.shared.model.Severity;
 import org.openintegrationengine.plugins.sentinel.shared.model.SubjectType;
 import org.openintegrationengine.plugins.sentinel.shared.model.TriggerState;
@@ -430,13 +436,143 @@ class LogMonitorEvaluationTest {
         try (MockedStatic<SettingsService> settings = mockStatic(SettingsService.class, CALLS_REAL_METHODS);
                 MockedStatic<LogEventsEvaluator> evaluator = mockStatic(LogEventsEvaluator.class, CALLS_REAL_METHODS)) {
             new TriggerEvaluatorJob().execute(null);
-            settings.verify(SettingsService::get, times(1));
+            settings.verify(SettingsService::readLogWindowSettings, times(1));
+            settings.verify(SettingsService::get, never());
             for (Monitor monitor : List.of(errors, warnings)) {
                 evaluator.verify(() -> LogEventsEvaluator.evaluate(
                         org.mockito.ArgumentMatchers.argThat((Monitor m) -> m.getId().equals(monitor.getId())),
                         any(), any(), any()), times(1));
             }
         }
+    }
+
+    @Test
+    void missingAndInvalidLogWindowPropertiesUseDefaultsAfterASuccessfulRead() {
+        database.setting("collector.interval.seconds", 45);
+        database.setting("evaluator.interval.seconds", "bad");
+        SentinelSettings read = SettingsService.readLogWindowSettings();
+        SentinelSettings defaults = new SentinelSettings();
+        assertEquals(45, read.getCollectorIntervalSeconds());
+        assertEquals(defaults.getEvaluatorIntervalSeconds(), read.getEvaluatorIntervalSeconds());
+        assertEquals(defaults.getSampleRetentionDays(), read.getSampleRetentionDays());
+    }
+
+    @Test
+    void anUnreadableSettingsTableCannotWidenTheWindowOrConsumeCountsBeforeRecovery() throws Exception {
+        database.setting("evaluator.interval.seconds", 30);
+        Monitor monitor = database.logMonitor("Log errors", "{\"windowSeconds\":30,\"threshold\":2}");
+        monitor.setUpdatedTime(NOW.minusSeconds(120));
+        MonitorRepository.updateMonitor(monitor);
+        samples(monitor, sample("node-a", NOW.minusSeconds(30), 0, null), sample("node-a", NOW, 0, null),
+                new MatchSample(null, "node-a", 0, null, NOW.plusSeconds(29), 1, null, true,
+                        "{\"" + NOW.plusSeconds(5).getEpochSecond() + "\":1}"));
+        TriggerEvaluatorJob.evaluateMonitor(monitor, NOW.plusSeconds(35));
+        TriggerState prior = logState(monitor);
+        assertEquals(30, Json.mapper().readTree(prior.getLastValueJson()).path("windowSeconds").asInt());
+        samples(monitor, new MatchSample(null, "node-a", 0, null, NOW.plusSeconds(59), 1, null, true,
+                "{\"" + NOW.plusSeconds(45).getEpochSecond() + "\":1}"));
+
+        // The engine controller cannot distinguish an unavailable table from a missing property.
+        when(ConfigurationController.getInstance().getProperty(
+                SentinelServletInterface.PLUGIN_POINT, "evaluator.interval.seconds")).thenReturn(null);
+        try (var connection = database.connection(); var sql = connection.createStatement()) {
+            sql.execute("RENAME TABLE CONFIGURATION TO unavailable_settings");
+            try {
+                TriggerEvaluatorJob.evaluateMonitor(monitor, NOW.plusSeconds(65));
+                assertEquals(prior.getLastValueJson(), logState(monitor).getLastValueJson());
+                assertEquals(prior.getLastEvaluatedTime(), logState(monitor).getLastEvaluatedTime());
+                assertTrue(events(monitor, AlertKind.PROBLEM).isEmpty());
+            } finally {
+                sql.execute("RENAME TABLE unavailable_settings TO CONFIGURATION");
+            }
+        }
+
+        TriggerEvaluatorJob.evaluateMonitor(monitor, NOW.plusSeconds(66));
+        JsonNode recovered = Json.mapper().readTree(logState(monitor).getLastValueJson());
+        assertEquals(30, recovered.path("windowSeconds").asInt());
+        assertEquals(1, recovered.path("count").asLong());
+        assertEquals(NOW.plusSeconds(59).toString(), recovered.path("judgedThrough").asText());
+        assertTrue(events(monitor, AlertKind.PROBLEM).isEmpty());
+    }
+
+    @Test
+    void aFailedSettingsReadSkipsWindowJudgingButContinuesTheOtherWorkInTheTick() throws Exception {
+        Monitor repeat = database.logMonitor("Repeating errors", "{\"clearMode\":\"MANUAL\"}");
+        Monitor timeout = database.logMonitor("Expiring errors", "{\"clearMode\":\"TIMEOUT\",\"clearAfterSeconds\":60}");
+        Monitor each = database.logMonitor("Individual errors", "{}");
+        Monitor channel = database.logMonitor("Channel monitor", "{}");
+        channel.setMonitorType(MonitorType.INACTIVITY);
+        MonitorRepository.updateMonitor(channel);
+        Instant openedAt = Instant.now().minusSeconds(120);
+        for (Monitor monitor : List.of(repeat, timeout, each)) {
+            evaluate(monitor, openedAt, breach(openedAt));
+        }
+        configure(each, "{\"condition\":\"EACH\",\"outcome\":\"NOTIFICATION\"}");
+        TriggerState kept = logState(repeat);
+        Long timeoutId = logState(timeout).getOpenAlertEventId();
+        Long eachId = logState(each).getOpenAlertEventId();
+        int repeatChecks = repeated.size();
+        try (var connection = database.connection(); var sql = connection.createStatement();
+                var settings = mockStatic(SettingsService.class, CALLS_REAL_METHODS);
+                var evaluator = mockStatic(LogEventsEvaluator.class, CALLS_REAL_METHODS);
+                var alerts = mockStatic(AlertEventRepository.class, CALLS_REAL_METHODS)) {
+            sql.execute("RENAME TABLE CONFIGURATION TO unavailable_settings");
+            try {
+                new TriggerEvaluatorJob().execute(null);
+            } finally {
+                sql.execute("RENAME TABLE unavailable_settings TO CONFIGURATION");
+            }
+            settings.verify(SettingsService::readLogWindowSettings, times(1));
+            evaluator.verifyNoInteractions();
+            scope.verify(() -> ScopeResolver.resolveStartedChannelSet(
+                    argThat((Monitor m) -> channel.getId().equals(m.getId()))));
+            alerts.verify(AlertEventRepository::listPendingProblemAlertEvents);
+            alerts.verify(AlertEventRepository::listPendingResolvedAlertEvents);
+        }
+        assertEquals(kept.getLastValueJson(), logState(repeat).getLastValueJson());
+        assertEquals(kept.getOpenAlertEventId(), logState(repeat).getOpenAlertEventId());
+        assertTrue(repeated.size() > repeatChecks);
+        assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(timeoutId).getStatus());
+        assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(eachId).getStatus());
+    }
+
+    @Test
+    void notificationRetriesResumeWhenQueueSpaceRunsOutAndVisitNewArrivalsBeforeWrapping() {
+        Monitor monitor = database.logMonitor("notification backlog", "{}");
+        List<Long> backlog = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            backlog.add(AlertEventRepository.insertAlertEvent(
+                    LogNotifications.notification(monitor, "held", "{}", NOW)).getId());
+        }
+        List<Long> attempted = new ArrayList<>();
+        AtomicInteger capacity = new AtomicInteger(2);
+        dispatch.when(ActionDispatcher::notificationRetryCapacity).thenAnswer(call -> capacity.get());
+        dispatch.when(() -> ActionDispatcher.onAlertOpened(any(), any())).thenAnswer(call -> {
+            AlertEvent event = call.getArgument(0);
+            attempted.add(event.getId());
+            if (attempted.size() == 1) {
+                capacity.set(0);
+            }
+            return null;
+        });
+        var retries = new TriggerEvaluatorJob.PendingNotificationRetries();
+        LeaseFence fence = LeaseFence.unmanaged();
+        retries.retry(fence);
+        assertEquals(List.of(backlog.get(0)), attempted);
+
+        List<Long> newer = new ArrayList<>();
+        for (int i = 0; i < 2; i++) {
+            newer.add(AlertEventRepository.insertAlertEvent(
+                    LogNotifications.notification(monitor, "fresh", "{}", NOW.plusSeconds(1))).getId());
+        }
+        capacity.set(2);
+        retries.retry(new LeaseFence(fence.leaseName(), fence.nodeId(), fence.epoch()));
+        assertEquals(List.of(backlog.get(0), backlog.get(1), backlog.get(2), newer.get(0), newer.get(1)), attempted);
+
+        // Held rows are still pending and can start a new sweep on the next tick.
+        retries.retry(fence);
+        assertEquals(List.of(backlog.get(0), backlog.get(1), backlog.get(2), newer.get(0), newer.get(1),
+                backlog.get(0), backlog.get(1), backlog.get(2), newer.get(0), newer.get(1)), attempted);
     }
 
     @Test

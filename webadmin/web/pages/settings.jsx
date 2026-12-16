@@ -42,7 +42,7 @@ const SETTINGS_FIELDS = [
         key: 'sampleRetentionDays',
         label: 'Sample retention (days)',
         min: 1, max: 90,
-        hint: 'How long raw activity samples are kept. Range 1–90.',
+        hint: 'How long Sentinel keeps raw activity samples, Log counts, and any matched lines stored with them. Range 1–90.',
     },
     {
         key: 'trendRetentionDays',
@@ -54,7 +54,7 @@ const SETTINGS_FIELDS = [
         key: 'resolvedAlertRetentionDays',
         label: 'Resolved alert retention (days)',
         min: 7, max: 3650,
-        hint: 'How long resolved problems are kept. Range 7–3650.',
+        hint: 'How long Sentinel keeps resolved problems and notifications, including notifications still pending delivery. Range 7–3650.',
     },
     {
         key: 'logQueueCapacity',
@@ -223,8 +223,9 @@ function ExportImportPanel() {
             <div className="panel-body">
                 <div className="sn-hint" style={{ marginBottom: 10, lineHeight: 1.55 }}>
                     <div>
-                        The export carries every monitor, action, and maintenance window as one JSON
-                        document.
+                        Export saves monitors, actions, and maintenance windows in one JSON document.
+                        If your channel access is restricted, the export omits Log monitors. Import skips
+                        actions with unresolved references to those monitors.
                     </div>
                     <div style={{ marginTop: 4 }}>
                         Import matches entities by <b>name</b>: known names are updated, new names

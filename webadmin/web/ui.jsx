@@ -302,31 +302,45 @@ export function viewIsActive() {
  * called; stale resolutions after unmount/re-run are dropped.
  *
  * refresh() re-reads like reload() but quietly: the data and any earlier error
- * stay as they are until the new answer arrives, so a poll does not flash a
- * loading state or hide a standing error while it is in flight. Set
- * discardDataOnError when a failed read invalidates the previous answer.
+ * stay as they are until the new answer arrives. Poll with refreshIfIdle()
+ * to give the current request time to finish. Set discardDataOnError when a
+ * failed read invalidates the previous answer.
  */
 export function useApi(fn, deps, { discardDataOnError = false } = {}) {
     const [state, setState] = React.useState({ data: null, error: null, loading: true });
     const [tick, setTick] = React.useState(0);
     const quietRef = React.useRef(false);
+    const pendingRef = React.useRef(null);
     React.useEffect(() => {
         let cancelled = false;
+        pendingRef.current = true;
         if (quietRef.current) quietRef.current = false;
         else setState((s) => ({ ...s, loading: true, error: null }));
         Promise.resolve().then(fn).then(
-            (data) => { if (!cancelled) setState({ data, error: null, loading: false }); },
+            (data) => {
+                if (cancelled) return;
+                pendingRef.current = false;
+                setState({ data, error: null, loading: false });
+            },
             (e) => {
-                if (!cancelled) setState((s) => ({ data: discardDataOnError ? null : s.data,
-                    error: errText(e), loading: false }));
+                if (cancelled) return;
+                pendingRef.current = false;
+                setState((s) => ({ data: discardDataOnError ? null : s.data, error: errText(e), loading: false }));
             },
         );
-        return () => { cancelled = true; };
+        return () => { cancelled = true; pendingRef.current = null; };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, deps ? [...deps, tick] : [tick]);
-    const reload = React.useCallback(() => setTick((t) => t + 1), []);
-    const refresh = React.useCallback(() => { quietRef.current = true; setTick((t) => t + 1); }, []);
-    return { data: state.data, error: state.error, loading: state.loading, reload, refresh };
+    const reload = React.useCallback(() => { pendingRef.current = true; setTick((t) => t + 1); }, []);
+    const refresh = React.useCallback(() => {
+        pendingRef.current = true;
+        quietRef.current = true;
+        setTick((t) => t + 1);
+    }, []);
+    const refreshIfIdle = React.useCallback(() => {
+        if (pendingRef.current === false) refresh();
+    }, [refresh]);
+    return { data: state.data, error: state.error, loading: state.loading, reload, refresh, refreshIfIdle };
 }
 
 /**

@@ -173,17 +173,34 @@ public final class AlertEventRepository {
     }
 
     public static List<AlertEvent> listPendingProblemAlertEvents() {
-        return listPending("listPendingProblemAlertEvents");
+        return listPending("listPendingProblemAlertEvents", Map.of());
     }
 
     public static List<AlertEvent> listPendingResolvedAlertEvents() {
-        return listPending("listPendingResolvedAlertEvents");
+        return listPending("listPendingResolvedAlertEvents", Map.of());
     }
 
-    private static List<AlertEvent> listPending(String statement) {
+    /** The upper ID for one notification retry sweep, without loading the alert bodies. */
+    public static long latestPendingNotificationId() {
+        try {
+            Long id = SqlConfig.getInstance().getSqlSessionManager().selectOne(stmt("latestPendingNotificationId"));
+            return id != null ? id : 0;
+        } catch (Exception e) {
+            log.error("Failed to read the last pending notification id", e);
+            throw new RepositoryException(e);
+        }
+    }
+
+    /** One bounded page of notification opened edges, in ID order. */
+    public static List<AlertEvent> listPendingNotificationAlertEvents(long after, long through, int limit) {
+        return listPending("listPendingNotificationAlertEvents", Map.of("after", after, "through", through,
+                "limit", limit));
+    }
+
+    private static List<AlertEvent> listPending(String statement, Map<String, Object> params) {
         try {
             List<Map<String, Object>> rows = SqlConfig.getInstance().getSqlSessionManager()
-                    .selectList(stmt(statement));
+                    .selectList(stmt(statement), params);
             List<AlertEvent> events = new ArrayList<>();
             for (Map<String, Object> row : rows) {
                 events.add(buildAlertEvent(row));

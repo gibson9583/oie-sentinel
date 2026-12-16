@@ -21,6 +21,7 @@ import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -33,8 +34,10 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.logging.log4j.Level;
@@ -45,26 +48,34 @@ import org.apache.logging.log4j.message.SimpleMessage;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.mirth.connect.server.controllers.ConfigurationController;
 import com.mirth.connect.server.logging.MirthLog4jFilter;
 
 import org.openintegrationengine.plugins.sentinel.server.db.AlertEventRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.MatchSample;
+import org.openintegrationengine.plugins.sentinel.server.db.MatchSampleRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.MonitorRepository;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.EvaluationOutcome;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.LogEventsEvaluator;
 import org.openintegrationengine.plugins.sentinel.server.service.MonitorService;
 import org.openintegrationengine.plugins.sentinel.server.service.SentinelAuditLog;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
+import org.openintegrationengine.plugins.sentinel.shared.SentinelServletInterface;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertEvent;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertKind;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertStatus;
 import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
 import org.openintegrationengine.plugins.sentinel.shared.model.MonitorType;
+import org.openintegrationengine.plugins.sentinel.shared.model.SentinelSettings;
 import org.openintegrationengine.plugins.sentinel.shared.model.Severity;
 import org.openintegrationengine.plugins.sentinel.shared.model.SubjectType;
+import org.openintegrationengine.plugins.sentinel.shared.model.TriggerState;
 
 /** The per-node flush against the real Derby schema and mapper: count rows, their completeness, and notifications. */
 class LogMatchFlushJobTest {
@@ -505,7 +516,8 @@ class LogMatchFlushJobTest {
         List<String> stored = secondCounts(monitor);
         assertEquals(t.toEpochMilli(), Json.mapper().readTree(stored.get(0)).get("until").asLong());
         assertTrue(rows.get(0).sampleTime().isBefore(t), "the row's own time is where counting had reached");
-        assertNull(stored.get(1), "a complete row with nothing matched keeps no per-second counts");
+        assertEquals(List.of(MatchSample.DEFINITION), fieldNames(stored.get(1)),
+                "even a complete zero row identifies the definition it watched");
     }
 
     /**
@@ -617,7 +629,7 @@ class LogMatchFlushJobTest {
     @Test
     void aMonitorSavedWhileAFlushListsTheMonitorsDoesNotCountThatFlushUnderItsNewRule() throws Exception {
         counting();
-        Monitor monitor = database.logMonitor("alpha", "{\"pattern\": \"ALPHA\"}");
+        Monitor monitor = database.logMonitor("alpha", "{\"pattern\": \"ALPHA\", \"includeMatches\": true}");
         Instant t = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(120);
         flushAt(t);
         matched(Level.ERROR, "x", "ALPHA after the save", t.plusMillis(31_500).toEpochMilli());
@@ -627,7 +639,7 @@ class LogMatchFlushJobTest {
                     .thenAnswer(call -> {
                         Object listed = call.callRealMethod();
                         Monitor saved = MonitorRepository.getMonitor(monitor.getId());
-                        saved.setConfigJson("{\"pattern\": \"BETA\"}");
+                        saved.setConfigJson("{\"pattern\": \"BETA\", \"includeMatches\": true}");
                         saved.setUpdatedTime(t.plusSeconds(31));
                         MonitorRepository.updateMonitor(saved);
                         clock.set(t.plusSeconds(32));
@@ -635,12 +647,115 @@ class LogMatchFlushJobTest {
                     });
             LogMatchFlushJob.flush(pipeline, "node-a", clock::get);
         }
+        MatchSample old = rows(monitor).stream().filter(row -> row.matchCount() > 0).findFirst().orElseThrow();
+        assertEquals(t.plusSeconds(31), old.sampleTime(), "the delayed match was indexed after the save");
         flushAt(t.plusSeconds(40));
 
         EvaluationOutcome outcome = LogEventsEvaluator.evaluate(MonitorRepository.getMonitor(monitor.getId()),
                 t.plusSeconds(40));
         assertNotEquals(EvaluationOutcome.Result.BREACH, outcome.getResult(), outcome.getValueJson());
         assertEquals(0, Json.mapper().readTree(outcome.getValueJson()).path("count").asLong());
+
+        matched(Level.ERROR, "x", "BETA under the new rule", t.plusSeconds(42).toEpochMilli());
+        flushAt(t.plusSeconds(61));
+        EvaluationOutcome updated = LogEventsEvaluator.evaluate(MonitorRepository.getMonitor(monitor.getId()),
+                t.plusSeconds(61));
+        JsonNode matches = Json.mapper().readTree(updated.getValueJson()).path("matches");
+        assertEquals(1, matches.size(), updated.getValueJson());
+        assertEquals("BETA under the new rule", matches.get(0).path("message").asText());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false", "true"})
+    void anAheadCollectorCannotAttributeAnOldRuleMatchToTheSavedRule(boolean historical) throws Exception {
+        counting();
+        Monitor monitor = database.logMonitor("alpha", "{\"pattern\":\"ALPHA\",\"includeMatches\":true,\"windowSeconds\":60}");
+        Instant start = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(600);
+        monitor.setUpdatedTime(start.minusSeconds(60));
+        MonitorRepository.updateMonitor(monitor);
+        flushAt(start.minusSeconds(27)); // The collector clock is three seconds ahead of the evaluator.
+        matched(Level.ERROR, "x", "ALPHA under the old rule", start.plusSeconds(2).toEpochMilli());
+
+        AtomicReference<List<MatchSample>> old = new AtomicReference<>();
+        try (var samples = mockStatic(MatchSampleRepository.class, CALLS_REAL_METHODS);
+                var monitors = mockStatic(MonitorRepository.class, CALLS_REAL_METHODS)) {
+            samples.when(() -> MatchSampleRepository.insertSamples(any())).thenAnswer(call -> {
+                old.set(call.getArgument(0));
+                if (!historical) {
+                    call.callRealMethod();
+                }
+                return null;
+            });
+            monitors.when(() -> MonitorRepository.listMonitors(null, MonitorType.LOG_EVENTS, Boolean.TRUE, null))
+                    .thenAnswer(call -> {
+                        Object listed = call.callRealMethod();
+                        Monitor saved = MonitorRepository.getMonitor(monitor.getId());
+                        saved.setUpdatedTime(start.plusSeconds(1));
+                        saved.setConfigJson("{\"pattern\":\"BETA\",\"includeMatches\":true,\"windowSeconds\":60}");
+                        MonitorRepository.updateMonitor(saved);
+                        return listed;
+                    });
+            flushAt(start.plusSeconds(3));
+        }
+        assertEquals(start.plusSeconds(2), old.get().get(0).sampleTime(), "the old row is stamped after the save");
+        Monitor saved = MonitorRepository.getMonitor(monitor.getId());
+        if (historical) {
+            assertTrue(NodeLeaseRepository.refreshNodePresence("sentinel-presence-node-a", "node-a", 90, Map.of(),
+                    () -> true));
+            reportThrough(monitor, start, 10, 310);
+            Instant tick = start.plusSeconds(315);
+            EvaluationOutcome priorOutcome = LogEventsEvaluator.evaluate(saved, tick);
+            TriggerState prior = new TriggerState();
+            prior.setLastValueJson(priorOutcome.getValueJson());
+
+            MatchSampleRepository.insertSamples(old.get());
+            EvaluationOutcome retry = LogEventsEvaluator.evaluate(saved, tick, new SentinelSettings(), prior);
+            assertTrue(LogEventsEvaluator.judgedNothing(retry), retry.getValueJson());
+            return;
+        }
+
+        flushAt(start.plusSeconds(33)); // Switch to the newly saved rule.
+        EvaluationOutcome noMatch = LogEventsEvaluator.evaluate(saved, start.plusSeconds(35));
+        assertNotEquals(EvaluationOutcome.Result.BREACH, noMatch.getResult(), noMatch.getValueJson());
+        assertEquals(0, Json.mapper().readTree(noMatch.getValueJson()).path("count").asLong());
+
+        matched(Level.ERROR, "x", "BETA under the saved rule", start.plusSeconds(34).toEpochMilli());
+        flushAt(start.plusSeconds(53));
+        EvaluationOutcome matched = LogEventsEvaluator.evaluate(saved, start.plusSeconds(55));
+        assertEquals(EvaluationOutcome.Result.BREACH, matched.getResult(), matched.getValueJson());
+        JsonNode details = Json.mapper().readTree(matched.getValueJson());
+        assertEquals(1, details.path("count").asLong(), matched.getValueJson());
+        assertEquals(1, details.path("matches").size(), matched.getValueJson());
+        assertEquals("BETA under the saved rule", details.path("matches").get(0).path("message").asText());
+    }
+
+    @Test
+    void aDelayedFirstFlushPreservesTheExactSaveAndItsMatches() throws Exception {
+        counting();
+        Monitor monitor = database.logMonitor("errors", "{\"pattern\":\"ALPHA\",\"includeMatches\":true}");
+        Instant start = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(120);
+        Instant savedAt = start.plusSeconds(1).plusNanos(234_567_000);
+        monitor.setUpdatedTime(savedAt);
+        MonitorRepository.updateMonitor(monitor);
+
+        LogPipeline delayed = spy(pipeline);
+        doAnswer(call -> {
+            matched(Level.ERROR, "x", "ALPHA after the precise save", start.plusSeconds(4).toEpochMilli());
+            return call.callRealMethod();
+        }).when(delayed).coveredThrough(any());
+        AtomicInteger calls = new AtomicInteger();
+        LogMatchFlushJob.flush(delayed, "node-a",
+                () -> start.plusSeconds(calls.getAndIncrement() < 2 ? 2 : 5));
+        flushAt(start.plusSeconds(32));
+
+        List<MatchSample> samples = MatchSampleRepository.listCountRows(monitor.getId(), start, start.plusSeconds(35));
+        assertEquals(start.plusSeconds(4), samples.get(0).sampleTime());
+        assertEquals(savedAt, samples.get(0).coverageTime());
+        EvaluationOutcome outcome = LogEventsEvaluator.evaluate(MonitorRepository.getMonitor(monitor.getId()),
+                start.plusSeconds(35));
+        assertEquals(EvaluationOutcome.Result.BREACH, outcome.getResult(), outcome.getValueJson());
+        assertEquals("ALPHA after the precise save",
+                Json.mapper().readTree(outcome.getValueJson()).path("matches").get(0).path("message").asText());
     }
 
     /**
@@ -750,9 +865,9 @@ class LogMatchFlushJobTest {
                 stored.add(result.getString(1));
             }
         }
-        assertEquals(List.of("until"), fieldNames(stored.get(0)), "nothing matched, and the first row is incomplete");
-        assertEquals(3_600, Json.mapper().readTree(stored.get(1)).size());
-        assertEquals(List.of("until"), fieldNames(stored.get(2)),
+        assertEquals(List.of(MatchSample.DEFINITION, "until"), fieldNames(stored.get(0)), "nothing matched, and the first row is incomplete");
+        assertEquals(3_601, Json.mapper().readTree(stored.get(1)).size());
+        assertEquals(List.of(MatchSample.DEFINITION, "until"), fieldNames(stored.get(2)),
                 "past the cap only the total is kept, and when its flush drained");
     }
 
@@ -807,6 +922,136 @@ class LogMatchFlushJobTest {
         assertFalse(outcome.getValueJson().contains("before the window"), outcome.getValueJson());
     }
 
+    @ParameterizedTest
+    @CsvSource({"AT_LEAST, 250, 240, BREACH, false, false", "AT_LEAST, 175, 240, BREACH, true, false",
+            "AT_LEAST, 175, 240, BREACH, true, true", "AT_MOST, 250, 250, OK, false, false"})
+    void aDelayedFlushFindsCountsAndMatchesAfterAnotherWriterAdvancesTheCursor(String condition, int eventSecond,
+            int previousEnd, EvaluationOutcome.Result expected, boolean historical, boolean coverageBeforeRetention)
+            throws Exception {
+        counting();
+        Monitor monitor = database.logMonitor("errors", "{\"condition\":\"" + condition
+                + "\",\"windowSeconds\":60,\"threshold\":" + ("AT_MOST".equals(condition) ? 0 : 1)
+                + ",\"includeMatches\":true}");
+        Instant start = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(600);
+        Instant coverageStart = coverageBeforeRetention ? start.minusSeconds(86_400) : start;
+        flushAt(coverageStart.plusSeconds(1));
+        reportThrough(monitor, start, 0, 240);
+        if (previousEnd > 240) {
+            reportThrough(monitor, start, previousEnd, previousEnd);
+        }
+        TriggerState prior = new TriggerState();
+        SentinelSettings settings = new SentinelSettings();
+        settings.setSampleRetentionDays(1);
+        EvaluationOutcome baseline = LogEventsEvaluator.evaluate(monitor, start.plusSeconds(previousEnd + 5), settings);
+        prior.setLastValueJson(baseline.getValueJson());
+        assertEquals(start.plusSeconds(previousEnd).toString(),
+                Json.mapper().readTree(baseline.getValueJson()).path("judgedThrough").asText());
+
+        Instant began = coverageStart.plusSeconds(31);
+        Instant resumed = start.plusSeconds(270);
+        AtomicReference<Instant> clock = new AtomicReference<>(began);
+        LogMatchFlushJob.flush(pipeline, "node-a", () -> {
+            if (clock.compareAndSet(began, resumed)) {
+                return began;
+            }
+            if (clock.compareAndSet(resumed, resumed.plusMillis(1))) {
+                matched(Level.ERROR, "x", "matched while the flush was stalled",
+                        start.plusSeconds(eventSecond).toEpochMilli());
+                if (historical) {
+                    matched(Level.ERROR, "x", "another historical match", start.plusSeconds(eventSecond).toEpochMilli());
+                    matched(Level.ERROR, "x", "a newer match from the same flush", start.plusSeconds(260).toEpochMilli());
+                }
+            }
+            return clock.get();
+        });
+        Instant indexed = start.plusSeconds(historical ? 260 : eventSecond);
+        List<MatchSample> delayed = MatchSampleRepository.listCountRows(monitor.getId(), indexed, indexed).stream()
+                .filter(row -> row.nodeId().equals("node-a")).toList();
+        assertEquals(1, delayed.size());
+        assertEquals(coverageStart.plusSeconds(30), delayed.get(0).coverageTime());
+        if (!coverageBeforeRetention) {
+            flushAt(start.plusSeconds(301));
+        }
+        reportThrough(monitor, start, 270, 300);
+
+        EvaluationOutcome evaluated = LogEventsEvaluator.evaluate(monitor, start.plusSeconds(305), settings, prior);
+        assertEquals(expected, evaluated.getResult(), evaluated.getValueJson());
+        JsonNode details = Json.mapper().readTree(evaluated.getValueJson());
+        assertEquals(historical ? 2 : 1, details.path("count").asLong());
+        assertEquals(historical, details.path("lateBreach").asBoolean());
+        assertEquals(1, details.path("spanCount").asLong());
+        assertEquals(historical ? 2 : 1, details.path("matches").size(), evaluated.getValueJson());
+        assertEquals("matched while the flush was stalled", details.path("matches").get(0).path("message").asText());
+        prior.setLastValueJson(evaluated.getValueJson());
+
+        EvaluationOutcome retry = LogEventsEvaluator.evaluate(monitor, start.plusSeconds(305), settings, prior);
+        assertTrue(LogEventsEvaluator.judgedNothing(retry), retry.getValueJson());
+        if (!coverageBeforeRetention) {
+            flushAt(start.plusSeconds(311));
+        }
+        reportThrough(monitor, start, 310, 310);
+        EvaluationOutcome overlap = LogEventsEvaluator.evaluate(monitor, start.plusSeconds(311), settings, prior);
+        JsonNode next = Json.mapper().readTree(overlap.getValueJson());
+        assertEquals(1, next.path("count").asLong());
+        assertEquals(0, next.path("spanCount").asLong(), "the next window can overlap without covering the match twice");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"271", "315"})
+    void anIndexAfterTheTickDoesNotHideAnOlderHeartbeat(int newestMatch) throws Exception {
+        counting();
+        Monitor monitor = database.logMonitor("heartbeat",
+                "{\"condition\":\"AT_MOST\",\"threshold\":0,\"windowSeconds\":60}");
+        // A future fixed tick keeps the +315 index beyond the old tick-plus-30-second bound.
+        Instant start = Instant.now().truncatedTo(ChronoUnit.SECONDS).plusSeconds(600);
+        for (String node : List.of("node-a", "node-b")) {
+            assertTrue(NodeLeaseRepository.refreshNodePresence("sentinel-presence-" + node, node, 90, Map.of(),
+                    () -> true));
+        }
+        flushAt(start.plusSeconds(61));
+        reportThrough(monitor, start, 0, 240);
+        TriggerState prior = new TriggerState();
+        prior.setLastValueJson(LogEventsEvaluator.evaluate(monitor, start.plusSeconds(245)).getValueJson());
+
+        Instant indexed = start.plusSeconds(newestMatch);
+        AtomicInteger clockReads = new AtomicInteger();
+        LogMatchFlushJob.flush(pipeline, "node-a", () -> {
+            int read = clockReads.getAndIncrement();
+            if (read == 0) {
+                return start.plusSeconds(131);
+            }
+            if (read == 1) {
+                matched(Level.ERROR, "x", "heartbeat in the window", start.plusSeconds(240).toEpochMilli());
+                matched(Level.ERROR, "x", "heartbeat after the tick", indexed.toEpochMilli());
+            }
+            return indexed;
+        });
+        String lease = "sentinel-presence-node-a";
+        assertTrue(NodeLeaseRepository.releaseNodeLease(lease, "node-a",
+                NodeLeaseRepository.getNodeLease(lease).getLeaseEpoch()));
+        reportThrough(monitor, start, 270, 270);
+        MatchSampleRepository.insertSamples(List.of(new MatchSample(null, "node-b", monitor.getId(), null,
+                start.plusSeconds(272), 2, null, true,
+                "{\"" + start.plusSeconds(240).getEpochSecond() + "\":2}")));
+
+        Instant tick = start.plusSeconds(270);
+        EvaluationOutcome evaluated = LogEventsEvaluator.evaluate(monitor, tick, new SentinelSettings(), prior);
+        assertEquals(EvaluationOutcome.Result.OK, evaluated.getResult(), evaluated.getValueJson());
+        JsonNode details = Json.mapper().readTree(evaluated.getValueJson());
+        assertEquals(1, details.path("count").asLong(), evaluated.getValueJson());
+        assertEquals(1, details.path("perNode").path("node-a").asLong(), evaluated.getValueJson());
+        assertEquals(0, details.path("perNode").path("node-b").asLong(), evaluated.getValueJson());
+        assertEquals(tick.toString(), details.path("judgedThrough").asText(), evaluated.getValueJson());
+    }
+
+    private void reportThrough(Monitor monitor, Instant start, int from, int to) {
+        List<MatchSample> samples = new ArrayList<>();
+        for (int second = from; second <= to; second += 30) {
+            samples.add(new MatchSample(null, "node-b", monitor.getId(), null, start.plusSeconds(second), 0, null, true));
+        }
+        MatchSampleRepository.insertSamples(samples);
+    }
+
     @Test
     void aQueueCapacitySavedOnAnotherNodeIsAppliedHereAtTheNextFlushAndKeepsWhatIsQueued() {
         database.logMonitor("errors", "{}");
@@ -823,6 +1068,36 @@ class LogMatchFlushJobTest {
         flush();
         assertEquals(2_500, pipeline.queue().capacity());
         assertEquals(3, pipeline.queue().depth(), "lines already queued stay");
+    }
+
+    @Test
+    void aFailedCapacityReadKeepsTheLiveQueueAndStillWritesMatches() throws Exception {
+        database.setting("log.queue.capacity", 10_000);
+        Monitor monitor = database.logMonitor("errors", "{}");
+        counting();
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(60);
+        flushAt(now);
+        assertEquals(10_000, pipeline.queue().capacity());
+        matched(Level.ERROR, "x", "drained during the outage", now.plusSeconds(1).toEpochMilli());
+        pipeline.matcher().stop(2_000);
+        for (int i = 0; i < 1_050; i++) {
+            pipeline.queue().offer(LogQueueTest.event(Level.ERROR, "x", "queued"));
+        }
+        when(ConfigurationController.getInstance().getProperty(
+                SentinelServletInterface.PLUGIN_POINT, "log.queue.capacity")).thenReturn(null);
+        try (var connection = database.connection(); var sql = connection.createStatement()) {
+            sql.execute("RENAME TABLE CONFIGURATION TO unavailable_settings");
+            try {
+                flushAt(now.plusSeconds(10));
+                pipeline.queue().offer(LogQueueTest.event(Level.ERROR, "x", "arrived during the outage"));
+                assertEquals(10_000, pipeline.queue().capacity());
+                assertEquals(1_051, pipeline.queue().depth());
+                assertEquals(0, pipeline.queue().dropped());
+                assertEquals(List.of(0L, 1L), counts(rows(monitor)));
+            } finally {
+                sql.execute("RENAME TABLE unavailable_settings TO CONFIGURATION");
+            }
+        }
     }
 
     @Test

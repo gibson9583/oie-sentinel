@@ -6,7 +6,7 @@ import { load, nodes, textOf } from './harness.mjs';
 
 const dashboard = await load('web/pages/dashboard.jsx',
     "export { platform };\nexport { LogCaptureStatus } from './log-capture-status.jsx';");
-const settings = await load('web/pages/settings.jsx', 'export { platform };');
+const settings = await load('web/pages/settings.jsx', 'export { platform, ExportImportPanel };');
 
 /* Calls a page with the first null-initialized states and the useApi states replaced in order. */
 function renderWith(mod, page, { nulls = [], apis = [] }) {
@@ -59,6 +59,8 @@ test('Settings shows the log queue capacity and sends it on every save', async (
     const label = tree.find((n) => n.type === 'label' && n.children.includes('Log queue capacity (lines)'));
     assert.ok(label, 'the field is shown');
     assert.match(textOf(tree), /Takes effect within one collector interval/);
+    assert.match(textOf(tree), /Log counts, and any matched lines stored with them/);
+    assert.match(textOf(tree), /notifications still pending delivery/);
     assert.doesNotMatch(textOf(tree), /cluster|node/i, 'no cluster talk in the Settings text');
     const input = tree.filter((n) => n.type === 'input').find((n) => n.props.value === '2500');
     assert.equal(input.props.min, 100);
@@ -73,4 +75,10 @@ test('Settings shows the log queue capacity and sends it on every save', async (
     body = null;
     await save(render(form({ logQueueCapacity: 50 })));
     assert.equal(body, null, 'an out-of-range capacity is refused before the round trip');
+});
+
+test('Export explains how channel restrictions affect Log monitors and their action references', () => {
+    const help = textOf(settings.ExportImportPanel());
+    assert.match(help, /channel access is restricted, the export omits Log monitors/);
+    assert.match(help, /Import skips actions with unresolved references/);
 });

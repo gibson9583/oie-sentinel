@@ -23,12 +23,13 @@ const detail = (ev) => ({ event: ev, monitorName: 'Errors', monitorType: 'LOG_EV
 
 /* One scenario's host: the api answers the detail until `fail` is set, the poll timers are recorded. */
 function host(mod, ev) {
-    const state = { fail: false, requests: [], timers: [] };
+    const state = { fail: false, respond: null, requests: [], timers: [] };
     const saved = { get: mod.platform.api.get, post: mod.platform.api.post, store: mod.platform.store.getState,
         setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval };
     mod.platform.api.get = async (path) => {
         state.requests.push(`GET ${path}`);
         if (path.endsWith('/core/users')) return [];
+        if (state.respond) return state.respond(path);
         if (state.fail) throw new Error('HTTP 403 Forbidden');
         return detail(ev);
     };
@@ -112,9 +113,127 @@ test('the Notifications detail re-reads on a poll and drops the matched lines wh
         const shown = textOf(view);
         assert.equal(shown.includes(LINE), false, shown);
         assert.ok(shown.includes(NOTE_HINT), shown);
+        assert.match(shown, /Dispatch history is unavailable/);
+        assert.doesNotMatch(shown, /No actions were dispatched/);
         assert.ok(shown.includes('HTTP 403 Forbidden'), shown);
     }
 });
+
+const notification = (overrides) => event({ kind: 'NOTIFICATION', status: 'RESOLVED', ...overrides });
+const detailViews = [
+    ['Dashboard', dashboard, dashboard.ProblemInline,
+        (ev) => ({ problem: ev, channelNameOf: () => '?', onBack: () => {} }), event],
+    ['Notifications', notifications, notifications.NotificationDetail,
+        (ev) => ({ item: ev, label: 'Log', onBack: () => {} }), notification],
+    ['Problems', problems, problems.ProblemDetailPane,
+        (ev) => ({ id: ev.id, onBack: () => {}, onChanged: () => {} }), event],
+];
+
+for (const [name, mod, component, propsFor, makeEvent] of detailViews) {
+    test(`${name} slow initial and background detail reads finish despite repeated poll ticks`, async () => {
+        const ev = makeEvent();
+        const props = propsFor(ev);
+        const h = host(mod, ev);
+        const view = mountHooks(mod, component);
+        const pending = [];
+        h.respond = () => new Promise((resolve) => pending.push(resolve));
+        try {
+            view.render(props);
+            await settle();
+            const poll = h.polls()[0].fn;
+            const firePoll = async () => {
+                poll();
+                view.render(props);
+                await settle();
+            };
+
+            await firePoll();
+            await firePoll();
+            assert.equal(h.detailReads(), 1, 'polling waits for the initial request');
+            pending.shift()(detail(ev));
+            await settle();
+            assert.match(textOf(view.render(props)), /ORA-00942 on the ADT feed/);
+
+            await firePoll();
+            await firePoll();
+            await firePoll();
+            assert.equal(h.detailReads(), 2, 'polling waits for the current background request');
+            pending.shift()(detail({ ...ev, detailsJson: '{"count":1}' }));
+            await settle();
+            assert.doesNotMatch(textOf(view.render(props)), /ORA-00942 on the ADT feed/,
+                'the successful slow response removes matches that are no longer disclosed');
+            await firePoll();
+            assert.equal(h.detailReads(), 3, 'polling resumes when the request settles');
+            view.unmount();
+            pending.shift()(detail(ev));
+            await settle();
+            poll();
+            await settle();
+            assert.equal(h.detailReads(), 3, 'a retired timer cannot fetch again');
+        } finally {
+            view.unmount();
+            h.restore();
+        }
+    });
+
+    test(`${name} never displays a previous item's matches after changing the selected item`, async () => {
+        const ev = makeEvent();
+        const next = makeEvent({ id: 32, detailsJson: '{"count":0}' });
+        const h = host(mod, ev);
+        const view = mountHooks(mod, component);
+        const pending = [];
+        try {
+            view.render(propsFor(ev));
+            await settle();
+            assert.match(textOf(view.render(propsFor(ev))), /ORA-00942 on the ADT feed/);
+            h.respond = () => new Promise((resolve) => pending.push(resolve));
+            h.polls()[0].fn();
+            view.render(propsFor(ev));
+            await settle();
+            assert.doesNotMatch(textOf(view.render(propsFor(next))), /ORA-00942 on the ADT feed/,
+                'changing items hides the previous detail immediately');
+            await settle();
+            assert.equal(pending.length, 2, 'the new item starts its own request');
+            pending[1](detail(next));
+            pending[0](detail(ev));
+            await settle();
+            assert.doesNotMatch(textOf(view.render(propsFor(next))), /ORA-00942 on the ADT feed/,
+                'an obsolete response cannot replace the current result');
+        } finally {
+            view.unmount();
+            h.restore();
+        }
+    });
+
+    test(`${name} manual retry supersedes an in-flight background retry`, async () => {
+        const ev = makeEvent();
+        const props = propsFor(ev);
+        const h = host(mod, ev);
+        const view = mountHooks(mod, component);
+        const pending = [];
+        try {
+            h.fail = true;
+            view.render(props);
+            await settle();
+            h.respond = () => new Promise((resolve) => pending.push(resolve));
+            h.polls()[0].fn();
+            view.render(props);
+            await settle();
+            view.render(props).find((n) => n?.type === 'button' && textOf(n) === 'Retry').props.onClick();
+            view.render(props);
+            await settle();
+            assert.equal(pending.length, 2, 'the manual retry starts immediately');
+            pending[1](detail({ ...ev, detailsJson: '{"count":1}' }));
+            pending[0](detail(ev));
+            await settle();
+            assert.doesNotMatch(textOf(view.render(props)), /ORA-00942 on the ADT feed/,
+                'the superseded response cannot restore old matches');
+        } finally {
+            view.unmount();
+            h.restore();
+        }
+    });
+}
 
 test('a poll stops reading when the view is not the Sentinel view', async () => {
     const h = host(notifications, event());

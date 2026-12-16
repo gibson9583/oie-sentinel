@@ -338,8 +338,24 @@
                resolved_time, acknowledged_by, acknowledged_time, ack_comment, details_json, suppressed,
                problem_pending, resolution_pending
         FROM sentinel_alert_event
-        WHERE problem_pending = TRUE
+        WHERE problem_pending = TRUE AND (event_kind = 'PROBLEM' OR event_kind IS NULL)
         ORDER BY opened_time ASC, id ASC
+    </select>
+
+    <select id="latestPendingNotificationId" resultType="long">
+        SELECT MAX(id)
+        FROM sentinel_alert_event
+        WHERE problem_pending = TRUE AND event_kind = 'NOTIFICATION'
+    </select>
+
+    <select id="listPendingNotificationAlertEvents" parameterType="map" resultMap="alertEventResult">
+        SELECT id, monitor_id, subject_type, event_kind, channel_id, metadata_id, severity, status, message, opened_time,
+               resolved_time, acknowledged_by, acknowledged_time, ack_comment, details_json, suppressed,
+               problem_pending, resolution_pending
+        FROM sentinel_alert_event
+        WHERE problem_pending = TRUE AND event_kind = 'NOTIFICATION' AND id &gt; #{after} AND id &lt;= #{through}
+        ORDER BY id ASC
+        OFFSET 0 ROWS FETCH NEXT #{limit} ROWS ONLY
     </select>
 
     <select id="listPendingResolvedAlertEvents" resultMap="alertEventResult">
@@ -1049,8 +1065,10 @@
     <select id="listMatchSampleCounts" parameterType="map" resultMap="matchCountResult">
         SELECT id, node_id, sample_time, match_count, second_counts, complete
         FROM sentinel_match_sample
-        WHERE monitor_id = #{monitorId} AND channel_id IS NULL
-            AND sample_time &gt;= #{from} AND sample_time &lt;= #{to}
+        WHERE monitor_id = #{monitorId} AND channel_id IS NULL AND sample_time &gt;= #{from}
+        <if test="to != null">
+            AND sample_time &lt;= #{to}
+        </if>
         <if test="nodeId != null">
             AND node_id = #{nodeId} AND id &gt; #{after} AND match_count &gt; 0
         </if>
@@ -1064,6 +1082,14 @@
             AND sample_time &gt;= #{from} AND sample_time &lt;= #{to} AND samples_json IS NOT NULL
         ORDER BY sample_time DESC, id DESC
         OFFSET 0 ROWS FETCH NEXT #{limit} ROWS ONLY
+    </select>
+
+    <select id="listMatchSamplesById" parameterType="map" resultMap="matchSampleResult">
+        SELECT id, node_id, monitor_id, channel_id, sample_time, match_count, samples_json, complete
+        FROM sentinel_match_sample
+        WHERE monitor_id = #{monitorId} AND channel_id IS NULL AND samples_json IS NOT NULL
+            AND id IN <foreach collection="ids" item="id" open="(" separator="," close=")">#{id}</foreach>
+        ORDER BY sample_time DESC, id DESC
     </select>
 
     <!-- Chunked, like deleteActivitySamplesOlderThan. Derby has no LIMIT on DELETE, so a key

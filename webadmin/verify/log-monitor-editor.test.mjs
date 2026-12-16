@@ -115,13 +115,15 @@ test('the hints say what the condition and result change for a Log monitor', () 
 
     let tree = editorFor({ condition: 'EACH', outcome: 'NOTIFICATION' });
     assert.match(hint(tree, 'Min consecutive breaches'), /Not used when each occurrence is a notification/);
-    assert.match(hint(tree, 'Suppressed by'), /held back and never sent to actions/);
+    assert.match(hint(tree, 'Suppressed by'), /open problem at dispatch time/);
+    assert.match(hint(tree, 'Suppressed by'), /stays in the Notifications tab/);
     assert.doesNotMatch(hint(tree, 'Suppressed by'), /become eligible/);
     assert.match(textOf(tree), /counts problems only/, 'the history panel says notifications are not in it');
 
     tree = editorFor({ condition: 'AT_LEAST', threshold: 2, windowSeconds: 300, outcome: 'NOTIFICATION' });
     assert.match(hint(tree, 'Min consecutive breaches'), /before a notification is sent/);
-    assert.match(hint(tree, 'Suppressed by'), /held back and never sent to actions/);
+    assert.match(hint(tree, 'Suppressed by'), /open problem at dispatch time/);
+    assert.match(hint(tree, 'Suppressed by'), /stays in the Notifications tab/);
 
     tree = editorFor({ condition: 'AT_LEAST', threshold: 2, windowSeconds: 300, outcome: 'PROBLEM' });
     assert.match(hint(tree, 'Min consecutive breaches'), /before a problem opens/);

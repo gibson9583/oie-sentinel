@@ -39,7 +39,7 @@ class MatchSampleMapperContractTest {
     /** Statements whose rows become an AlertEvent or a TriggerState. */
     private static final Set<String> SUBJECT_ROW_STATEMENTS = Set.of(
             "getAlertEvent", "listAlertEvents", "listRecentAlertEvents", "listPendingProblemAlertEvents",
-            "listPendingResolvedAlertEvents", "getTriggerState", "listTriggerStatesByMonitor");
+            "listPendingResolvedAlertEvents", "listPendingNotificationAlertEvents", "getTriggerState", "listTriggerStatesByMonitor");
 
     @ParameterizedTest
     @ValueSource(strings = {"derby", "mysql", "oracle", "postgres", "sqlserver"})
@@ -59,16 +59,19 @@ class MatchSampleMapperContractTest {
     void countRowsAreReadOneByOneWithoutAChannel(String vendor) throws Exception {
         Configuration mapper = mapper(vendor);
         String where = "FROM sentinel_match_sample WHERE monitor_id = ? AND channel_id ";
-        String range = " AND sample_time >= ? AND sample_time <= ? ";
+        String select = "SELECT id, node_id, sample_time, match_count, second_counts, complete "
+                + where + "IS NULL AND sample_time >= ? ";
+        String order = "ORDER BY node_id, sample_time, id";
         MappedStatement counts = mapper.getMappedStatement("Sentinel.listMatchSampleCounts");
         BoundSql node = counts.getBoundSql(Map.of("monitorId", 7));
-        assertEquals("SELECT id, node_id, sample_time, match_count, second_counts, complete "
-                + where + "IS NULL" + range + "ORDER BY node_id, sample_time, id", normalized(node), vendor);
-        assertEquals(List.of("monitorId", "from", "to"), properties(node.getParameterMappings()), vendor);
-        BoundSql late = counts.getBoundSql(Map.of("monitorId", 7, "nodeId", "node-b", "after", 10));
-        assertEquals("SELECT id, node_id, sample_time, match_count, second_counts, complete "
-                + where + "IS NULL" + range + "AND node_id = ? AND id > ? AND match_count > 0 "
-                + "ORDER BY node_id, sample_time, id", normalized(late), vendor);
+        assertEquals(select + order, normalized(node), vendor);
+        assertEquals(List.of("monitorId", "from"), properties(node.getParameterMappings()), vendor);
+        BoundSql bounded = counts.getBoundSql(Map.of("monitorId", 7, "to", new Timestamp(0)));
+        assertEquals(select + "AND sample_time <= ? " + order, normalized(bounded), vendor);
+        assertEquals(List.of("monitorId", "from", "to"), properties(bounded.getParameterMappings()), vendor);
+        BoundSql late = counts.getBoundSql(Map.of("monitorId", 7, "to", new Timestamp(0), "nodeId", "node-b", "after", 10));
+        assertEquals(select + "AND sample_time <= ? AND node_id = ? AND id > ? AND match_count > 0 " + order,
+                normalized(late), vendor);
         assertEquals(List.of("monitorId", "from", "to", "nodeId", "after"), properties(late.getParameterMappings()), vendor);
         List<ResultMapping> nodeColumns = counts.getResultMaps().get(0).getResultMappings();
         assertEquals(List.of("id", "node_id", "sample_time", "match_count", "second_counts", "complete"),
@@ -77,6 +80,26 @@ class MatchSampleMapperContractTest {
         // Derby and Oracle hand a CLOB back as a Clob, not a String.
         assertEquals(vendor.equals("derby") || vendor.equals("oracle"),
                 nodeColumns.get(4).getTypeHandler() instanceof ClobStringTypeHandler, vendor + " second_counts type handler");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"derby", "mysql", "oracle", "postgres", "sqlserver"})
+    void pendingNotificationsUseASeparateBoundedPage(String vendor) throws Exception {
+        Configuration mapper = mapper(vendor);
+        String pending = vendor.equals("oracle") || vendor.equals("sqlserver") ? "1" : "TRUE";
+        BoundSql ordinary = mapper.getMappedStatement("Sentinel.listPendingProblemAlertEvents").getBoundSql(Map.of());
+        assertTrue(normalized(ordinary).endsWith("WHERE problem_pending = " + pending
+                + " AND (event_kind = 'PROBLEM' OR event_kind IS NULL) ORDER BY opened_time ASC, id ASC"), vendor);
+        BoundSql highWater = mapper.getMappedStatement("Sentinel.latestPendingNotificationId").getBoundSql(Map.of());
+        assertEquals("SELECT MAX(id) FROM sentinel_alert_event WHERE problem_pending = " + pending
+                + " AND event_kind = 'NOTIFICATION'", normalized(highWater), vendor);
+        BoundSql page = mapper.getMappedStatement("Sentinel.listPendingNotificationAlertEvents")
+                .getBoundSql(Map.of("after", 1L, "through", 30L, "limit", 10));
+        String limit = vendor.equals("mysql") || vendor.equals("postgres")
+                ? "LIMIT ?" : "OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY";
+        assertTrue(normalized(page).endsWith("WHERE problem_pending = " + pending
+                + " AND event_kind = 'NOTIFICATION' AND id > ? AND id <= ? ORDER BY id ASC " + limit), vendor);
+        assertEquals(List.of("after", "through", "limit"), properties(page.getParameterMappings()), vendor);
     }
 
     @ParameterizedTest
@@ -100,6 +123,17 @@ class MatchSampleMapperContractTest {
         // Derby and Oracle hand a CLOB back as a Clob, not a String.
         boolean clob = columns.get(6).getTypeHandler() instanceof ClobStringTypeHandler;
         assertEquals(vendor.equals("derby") || vendor.equals("oracle"), clob, vendor + " samples_json type handler");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"derby", "mysql", "oracle", "postgres", "sqlserver"})
+    void matchedLinesCanBeReadByTheIdsOfCountRows(String vendor) throws Exception {
+        MappedStatement statement = mapper(vendor).getMappedStatement("Sentinel.listMatchSamplesById");
+        BoundSql bound = statement.getBoundSql(Map.of("monitorId", 7, "ids", List.of(12L, 15L)));
+        assertTrue(normalized(bound).contains("WHERE monitor_id = ? AND channel_id IS NULL AND samples_json IS NOT NULL "
+                + "AND id IN ( ? , ? )"), vendor + " " + normalized(bound));
+        assertEquals(3, bound.getParameterMappings().size(), vendor);
+        assertEquals("Sentinel.matchSampleResult", statement.getResultMaps().get(0).getId(), vendor);
     }
 
     @ParameterizedTest
@@ -247,6 +281,7 @@ class MatchSampleMapperContractTest {
         Map<String, Object> params = new HashMap<>();
         params.put("sortColumn", "opened_time");
         params.put("sortDir", "DESC");
+        params.put("ids", List.of(0L));
         params.put("offset", 0);
         params.put("limit", 25);
         return params;

@@ -183,6 +183,40 @@ test('a filter change that fails or is still loading leaves none of the previous
 });
 
 for (const label of ['Retry', 'Refresh']) {
+    test(`${label} restores the monitor filter after a failed lookup without hiding the notification list`, async () => {
+        const get = mod.platform.api.get;
+        let reads = 0;
+        mod.platform.api.get = async (path) => {
+            if (path.endsWith('/monitors')) {
+                if (++reads === 1) throw new Error('HTTP 503');
+                return [{ id: 7, name: 'Deploys', monitorType: 'LOG_EVENTS' }];
+            }
+            if (path.endsWith('/notifications')) return { items: [note], total: 1 };
+            return [];
+        };
+        const view = mountHooks(mod, mod.NotificationsPage);
+        try {
+            view.render();
+            await settle();
+            const failed = view.render();
+            assert.match(textOf(failed), /Could not load the monitor filter/);
+            assert.match(textOf(failed), /HTTP 503/);
+            assert.equal(failed.find((n) => n?.type === 'select').props.disabled, true);
+            assert.ok(failed.some((n) => n?.type === 'tr' && n.props.onClick));
+            failed.find((n) => n?.type === 'button' && textOf(n) === label).props.onClick();
+            view.render();
+            await settle();
+            const restored = view.render();
+            assert.equal(reads, 2);
+            assert.equal(restored.find((n) => n?.type === 'select').props.disabled, false);
+            assert.doesNotMatch(textOf(restored), /Could not load the monitor filter/);
+            assert.ok(restored.some((n) => n?.type === 'option' && n.props.value === '7' && textOf(n) === 'Deploys'));
+        } finally {
+            view.unmount();
+            mod.platform.api.get = get;
+        }
+    });
+
     test(`${label} keeps failed notification rows hidden until a fresh list arrives`, async () => {
         const previous = { ...note, message: 'Previous notification' };
         const fresh = { ...note, id: note.id + 1, message: 'New notification' };

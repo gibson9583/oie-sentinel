@@ -78,13 +78,12 @@ final class LogWindowWatch {
         } else {
             assertEquals(expected, seconds, s.description + ": per-second counts");
         }
-        boolean legacy = (seconds.isEmpty() && sample.matchCount() > 0)
-                || sample.sampleTime().toEpochMilli() < s.upgradeAt;
-        MatchSample stored = sample.sampleTime().toEpochMilli() < s.upgradeAt
+        long stamp = sample.coverageTime().toEpochMilli();
+        boolean legacy = (seconds.isEmpty() && sample.matchCount() > 0) || stamp < s.upgradeAt;
+        MatchSample stored = stamp < s.upgradeAt
                 ? new MatchSample(sample.id(), sample.nodeId(), sample.monitorId(), sample.channelId(),
-                        sample.sampleTime(), sample.matchCount(), sample.samplesJson(), sample.complete(), null)
+                        sample.coverageTime(), sample.matchCount(), sample.samplesJson(), sample.complete(), null)
                 : sample;
-        long stamp = sample.sampleTime().toEpochMilli();
         long writtenAt = stored.secondCounts() == null || stamp >= s.now - LogWindowScenario.MARGIN ? stamp : s.now;
         ledger.wrote(new LogWindowLedger.Row(stored, s.now + s.writeDelay, new ArrayList<>(countedSinceFlush), legacy,
                 writtenAt));

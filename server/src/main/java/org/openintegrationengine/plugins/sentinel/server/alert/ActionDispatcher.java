@@ -199,6 +199,7 @@ public final class ActionDispatcher {
      * start being dropped loudly instead of piling up invisibly.
      */
     private static final int DISPATCH_QUEUE_CAPACITY = 500;
+    private static final int NON_NOTIFICATION_QUEUE_RESERVE = 96;
 
     /**
      * Hard wall-clock ceiling around every transport implementation.
@@ -431,6 +432,13 @@ public final class ActionDispatcher {
     public static void onAlertOpened(AlertEvent event, AlertPayload payload) {
         submitFenced("alert-opened dispatch for alert event " + eventId(event),
                 () -> dispatchLifecycle(event, payload, false));
+    }
+
+    /** Bulk retries leave room for ordinary alert work on the shared queue. */
+    public static int notificationRetryCapacity() {
+        ThreadPoolExecutor executor = dispatchExecutor;
+        return executor == null || executor.isShutdown() ? 0
+                : Math.max(0, executor.getQueue().remainingCapacity() - NON_NOTIFICATION_QUEUE_RESERVE);
     }
 
     /**
@@ -981,6 +989,7 @@ public final class ActionDispatcher {
             throw new DispatchDeferredException("Sentinel transport executor is not running");
         }
 
+        LeaseFence originatingFence = dispatchFence.get();
         // 0 = policy gate, 1 = transport started, 2 = cancelled before send.
         AtomicInteger transportState = new AtomicInteger();
         Future<Void> future;
@@ -993,13 +1002,26 @@ public final class ActionDispatcher {
                     throw new DispatchDeferredException("Cannot verify rollup recipient scope before delivery", uncertainty);
                 }
                 beforeTransport.run();
-                // Matched lines go out only while the monitor includes them at
-                // this last check; the option may have been turned off since.
-                try {
-                    currentPayload = MatchedLines.disclosedNow(currentPayload);
-                } catch (Exception uncertainty) {
-                    throw new DispatchDeferredException("Cannot verify matched-line disclosure before delivery",
-                            uncertainty);
+                if (MatchedLines.needsDisclosureLookup(currentPayload)) {
+                    // Turning matches off must apply even to a payload already queued.
+                    try {
+                        currentPayload = MatchedLines.disclosedNow(currentPayload);
+                    } catch (Exception uncertainty) {
+                        throw new DispatchDeferredException("Cannot verify matched-line disclosure before delivery",
+                                uncertainty);
+                    }
+                    // The lookup can wait on the database after authorization.
+                    // A new leader may own the still-pending edge by now.
+                    boolean current;
+                    try {
+                        current = SentinelLeadership.recheckFence(originatingFence);
+                    } catch (Exception uncertainty) {
+                        throw new DispatchDeferredException("Cannot verify leadership after matched-line disclosure",
+                                uncertainty);
+                    }
+                    if (!current) {
+                        throw new DispatchDeferredException("Leadership changed during matched-line disclosure");
+                    }
                 }
                 if (Thread.currentThread().isInterrupted()) {
                     throw new DispatchDeferredException("Transport was cancelled before delivery");

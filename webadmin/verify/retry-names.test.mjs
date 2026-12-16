@@ -53,14 +53,15 @@ test('Dashboard: the page Retry and the inline detail Retry have their own names
     unique([...retries(page), ...retries(inline)], ['Retry loading the dashboard', 'Retry loading the problem detail']);
 });
 
-test('Notifications: the list Retry and the detail Retry have their own names', () => {
+test('Notifications: the monitor filter, list and detail Retry buttons have distinct names', () => {
     const list = withState(notifications, {}, FAILED_API, () => notifications.NotificationsPage());
-    assert.deepEqual(retries(list), ['Retry loading notifications']);
+    const listNames = ['Retry loading the monitor filter', 'Retry loading notifications'];
+    assert.deepEqual(retries(list), listNames);
     const note = { id: 21, monitorId: 7, kind: 'NOTIFICATION', severity: 'AVERAGE', subjectType: 'SERVER', message: 'm' };
     const detail = withState(notifications, {}, FAILED_API,
         () => notifications.NotificationDetail({ item: note, label: 'Log', onBack: () => {} }));
     assert.deepEqual(retries(detail), ['Retry loading the notification']);
-    unique([...retries(list), ...retries(detail)], ['Retry loading notifications', 'Retry loading the notification']);
+    unique([...retries(list), ...retries(detail)], [...listNames, 'Retry loading the notification']);
 });
 
 const history = await load('web/pages/monitor-history.jsx', 'export { platform };');

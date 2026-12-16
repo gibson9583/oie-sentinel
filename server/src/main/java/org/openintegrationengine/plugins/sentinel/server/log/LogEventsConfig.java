@@ -6,6 +6,10 @@
 package org.openintegrationengine.plugins.sentinel.server.log;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -19,6 +23,7 @@ import org.slf4j.LoggerFactory;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
+import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
 
 /**
  * A Log monitor's {@code config_json}, parsed and checked. Every key is
@@ -48,6 +53,22 @@ public record LogEventsConfig(Level minLevel, String loggerPrefix, Pattern patte
 
     /** The broken config each monitor was last warned about, so a re-read every tick warns once. */
     private static final Map<Integer, String> WARNED = new ConcurrentHashMap<>();
+
+    /** The same stored save and config identity used to refresh a collector's tally. */
+    public static String definitionKey(Monitor monitor) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            digest.update(String.valueOf(monitor.getUpdatedTime()).getBytes(StandardCharsets.UTF_8));
+            String config = monitor.getConfigJson();
+            if (config != null) {
+                digest.update((byte) 0);
+                digest.update(config.getBytes(StandardCharsets.UTF_8));
+            }
+            return HexFormat.of().formatHex(digest.digest());
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException("SHA-256 unavailable", unavailable);
+        }
+    }
 
     /** @return whether each occurrence is sent on its own, by the node that matched it */
     public boolean notifiesEachOccurrence() {

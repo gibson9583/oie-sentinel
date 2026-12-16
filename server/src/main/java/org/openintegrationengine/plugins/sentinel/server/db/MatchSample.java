@@ -16,7 +16,7 @@ import java.time.Instant;
  * @param monitorId   the monitor the count belongs to
  * @param channelId   always {@code null}: a Log monitor's counts belong to no
  *                    channel
- * @param sampleTime  when the node flushed
+ * @param sampleTime  indexed time for finding this row, generally its coverage time
  * @param matchCount  matches since the node's previous flush, not a running
  *                    total
  * @param samplesJson the kept matches as a JSON array, or {@code null} when
@@ -27,12 +27,28 @@ import java.time.Instant;
  * @param secondCounts the matches per second of the lines' own time, as a
  *                    JSON object of epoch second to count, for example
  *                    {@code {"1764072000":3}}; only seconds with matches.
- *                    {@code null} when the count is zero, when the lines
- *                    fall in more than 3,600 seconds, and for rows written
- *                    before schema v15
+ *                    rows without per-second counts can still carry metadata
+ * @param coveredThrough original coverage time for an indexed delayed row, otherwise {@code null}
+ * @param definitionKey persisted monitor definition that produced this row, or {@code null} for older rows
  */
 public record MatchSample(Long id, String nodeId, int monitorId, String channelId, Instant sampleTime,
-        long matchCount, String samplesJson, boolean complete, String secondCounts) {
+        long matchCount, String samplesJson, boolean complete, String secondCounts, Instant coveredThrough,
+        String definitionKey) {
+
+    public static final String DEFINITION = "definition";
+
+    /** Metadata key in secondCounts for the exact original coverage time. */
+    public static final String COVERED_THROUGH = "coveredThrough";
+
+    public MatchSample(Long id, String nodeId, int monitorId, String channelId, Instant sampleTime,
+            long matchCount, String samplesJson, boolean complete, String secondCounts) {
+        this(id, nodeId, monitorId, channelId, sampleTime, matchCount, samplesJson, complete, secondCounts, null, null);
+    }
+
+    /** When counting had reached, even if the database locates the row by a newer match. */
+    public Instant coverageTime() {
+        return coveredThrough != null ? coveredThrough : sampleTime;
+    }
 
     /** A row without per-second counts. */
     public MatchSample(Long id, String nodeId, int monitorId, String channelId, Instant sampleTime,

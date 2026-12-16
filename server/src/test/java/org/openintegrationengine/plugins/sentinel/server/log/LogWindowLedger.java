@@ -81,11 +81,11 @@ final class LogWindowLedger {
         List<MatchSample> visible = new ArrayList<>();
         for (Row row : rows) {
             Instant time = row.sample().sampleTime();
-            if (row.visibleAt() <= now && !time.isBefore(from) && !time.isAfter(to)) {
+            if (row.visibleAt() <= now && !time.isBefore(from) && (to == null || !time.isAfter(to))) {
                 visible.add(row.sample());
             }
         }
-        visible.sort(Comparator.comparing(MatchSample::sampleTime));
+        visible.sort(Comparator.comparing(MatchSample::coverageTime));
         return visible;
     }
 
@@ -93,9 +93,9 @@ final class LogWindowLedger {
     Row newestSince(long saved, long now) {
         Row newest = null;
         for (Row row : rows) {
-            long time = row.sample().sampleTime().toEpochMilli();
+            long time = row.sample().coverageTime().toEpochMilli();
             if (row.visibleAt() <= now && time >= saved
-                    && (newest == null || time >= newest.sample().sampleTime().toEpochMilli())) {
+                    && (newest == null || time >= newest.sample().coverageTime().toEpochMilli())) {
                 newest = row;
             }
         }
@@ -119,7 +119,7 @@ final class LogWindowLedger {
             }
             Row row = rows.get((int) line[1]);
             if (!row.legacy() && line[2] >= since && line[2] < to * 1000 && row.visibleAt() <= now
-                    && row.sample().sampleTime().toEpochMilli() >= saved) {
+                    && row.sample().coverageTime().toEpochMilli() >= saved) {
                 written++;
             }
         }
@@ -155,7 +155,7 @@ final class LogWindowLedger {
                 continue;
             }
             Row row = rows.get((int) line[1]);
-            long rowTime = row.sample().sampleTime().toEpochMilli();
+            long rowTime = row.sample().coverageTime().toEpochMilli();
             if (row.visibleAt() > now || rowTime < saved) {
                 continue;
             }
@@ -185,17 +185,17 @@ final class LogWindowLedger {
         }
         List<Integer> visible = new ArrayList<>();
         for (int r = 0; r < rows.size(); r++) {
-            if (rows.get(r).visibleAt() <= now && rows.get(r).sample().sampleTime().toEpochMilli() >= saved) {
+            if (rows.get(r).visibleAt() <= now && rows.get(r).sample().coverageTime().toEpochMilli() >= saved) {
                 visible.add(r);
             }
         }
-        visible.sort(Comparator.comparing((Integer r) -> rows.get(r).sample().sampleTime()).thenComparing(r -> r));
+        visible.sort(Comparator.comparing((Integer r) -> rows.get(r).sample().coverageTime()).thenComparing(r -> r));
         Map<Integer, long[]> found = new HashMap<>();
         for (int k = 1; k < visible.size(); k++) {
             Row row = rows.get(visible.get(k));
             if (row.legacy() && !row.lines().isEmpty()) {
                 found.put(visible.get(k), new long[] {
-                        Math.floorDiv(rows.get(visible.get(k - 1)).sample().sampleTime().toEpochMilli(), 1000L),
+                        Math.floorDiv(rows.get(visible.get(k - 1)).sample().coverageTime().toEpochMilli(), 1000L),
                         spanEnd(row)});
             }
         }
@@ -207,7 +207,7 @@ final class LogWindowLedger {
 
     /** The last second a row without per-second counts can hold a line in, from the row alone. */
     static long spanEnd(Row row) {
-        long at = row.sample().sampleTime().toEpochMilli();
+        long at = row.sample().coverageTime().toEpochMilli();
         return Math.floorDiv(Math.max(at + 1000, Math.max(stored(row, "until"), stored(row, "written"))), 1000L);
     }
 
@@ -286,7 +286,7 @@ final class LogWindowLedger {
         StringBuilder text = new StringBuilder("Visible rows (time, count, seconds, complete):");
         for (Row row : rows) {
             if (row.visibleAt() <= now) {
-                text.append(" [").append(row.sample().sampleTime().toEpochMilli() - start).append(", ")
+                text.append(" [").append(row.sample().coverageTime().toEpochMilli() - start).append(", ")
                         .append(row.sample().matchCount()).append(", ").append(row.sample().secondCounts())
                         .append(", ").append(row.sample().complete()).append(']');
             }
@@ -315,7 +315,9 @@ final class LogWindowLedger {
         if (sample.secondCounts() != null) {
             for (Iterator<Map.Entry<String, JsonNode>> fields = read(sample.secondCounts()).fields(); fields.hasNext(); ) {
                 Map.Entry<String, JsonNode> field = fields.next();
-                if (!field.getKey().equals("until") && !field.getKey().equals("written")) {
+                if (!field.getKey().equals("until") && !field.getKey().equals("written")
+                        && !field.getKey().equals(MatchSample.DEFINITION)
+                        && !field.getKey().equals(MatchSample.COVERED_THROUGH)) {
                     seconds.put(Long.parseLong(field.getKey()), field.getValue().asLong());
                 }
             }

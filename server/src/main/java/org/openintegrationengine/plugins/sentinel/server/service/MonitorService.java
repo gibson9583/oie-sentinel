@@ -643,9 +643,11 @@ public final class MonitorService {
                 validateDeployedStates(config);
                 break;
             case LOG_EVENTS:
-                SentinelSettings settings = SettingsService.get();
-                LogEventsConfig.parse(config).requireWindowWithin(settings.getEvaluatorIntervalSeconds(),
-                        settings.getSampleRetentionDays());
+                LogEventsConfig logConfig = LogEventsConfig.parse(config);
+                if (logConfig.usesWindow()) {
+                    SentinelSettings settings = SettingsService.readLogWindowSettings();
+                    logConfig.requireWindowWithin(settings.getEvaluatorIntervalSeconds(), settings.getSampleRetentionDays());
+                }
                 break;
         }
     }

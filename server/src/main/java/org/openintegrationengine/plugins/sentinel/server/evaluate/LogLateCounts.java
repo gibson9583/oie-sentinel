@@ -15,6 +15,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.PrimitiveIterator;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -29,7 +30,7 @@ import org.openintegrationengine.plugins.sentinel.shared.model.TriggerState;
 public final class LogLateCounts {
     private static final String ROWS = "countRowsThrough";
 
-    private record Seen(long id, long second) { }
+    private record Seen(long id, long coveredSecond, long indexedSecond) { }
 
     record Breach(LogWindowCount.Windows windows, long end) { }
 
@@ -44,9 +45,12 @@ public final class LogLateCounts {
         if (tracked) {
             value.path(ROWS).fields().forEachRemaining(entry -> {
                 JsonNode row = entry.getValue();
-                if (row.isArray() && row.size() == 2 && row.get(0).isIntegralNumber() && row.get(1).isIntegralNumber()) {
-                    Seen seen = new Seen(row.get(0).asLong(), row.get(1).asLong());
-                    if (seen.second() >= cutoff) {
+                if (row.isArray() && (row.size() == 2 || row.size() == 3)
+                        && row.get(0).isIntegralNumber() && row.get(1).isIntegralNumber()) {
+                    long covered = row.get(1).asLong();
+                    long indexed = row.path(2).isIntegralNumber() ? row.get(2).asLong() : covered;
+                    Seen seen = new Seen(row.get(0).asLong(), covered, indexed);
+                    if (seen.indexedSecond() >= cutoff) {
                         prior.put(entry.getKey(), seen);
                     }
                 }
@@ -68,9 +72,17 @@ public final class LogLateCounts {
 
     void observe(List<MatchSample> rows) {
         for (MatchSample row : rows) {
+            if (row.id() == null) {
+                continue;
+            }
             Seen seen = current.get(row.nodeId());
-            if (row.id() != null && (seen == null || row.id() > seen.id())) {
-                current.put(row.nodeId(), new Seen(row.id(), row.sampleTime().getEpochSecond()));
+            long indexed = row.sampleTime().getEpochSecond();
+            if (seen == null || row.id() > seen.id()) {
+                long indexedThrough = seen == null ? indexed : Math.max(indexed, seen.indexedSecond());
+                current.put(row.nodeId(), new Seen(row.id(), row.coverageTime().getEpochSecond(), indexedThrough));
+            } else if (indexed > seen.indexedSecond()) {
+                // A lower id can still be retained after the latest flush was pruned.
+                current.put(row.nodeId(), new Seen(seen.id(), seen.coveredSecond(), indexed));
             }
         }
     }
@@ -81,16 +93,22 @@ public final class LogLateCounts {
                 Seen seen = current.get(node);
                 if (seen == null || seen.id() == 0) {
                     // Remember a live writer even if no row has been observed since the save.
-                    current.put(node, new Seen(0, observed));
+                    current.put(node, new Seen(0, observed, observed));
                 }
             }
         }
         ObjectNode rows = value.putObject(ROWS);
-        current.forEach((nodeId, seen) -> rows.putArray(nodeId).add(seen.id()).add(seen.second()));
+        current.forEach((nodeId, seen) -> {
+            var position = rows.putArray(nodeId).add(seen.id()).add(seen.coveredSecond());
+            if (seen.indexedSecond() != seen.coveredSecond()) {
+                position.add(seen.indexedSecond());
+            }
+        });
     }
 
     Breach find(Monitor monitor, List<MatchSample> rows, Instant from, Set<String> active, long through,
-            long length, long countedFrom, long cutoff, Instant now, long allowance, int threshold) {
+            long length, long countedFrom, long cutoff, Instant now, long allowance, int threshold,
+            Predicate<MatchSample> currentDefinition) {
         if (!tracked || through <= cutoff) {
             return null;
         }
@@ -102,7 +120,7 @@ public final class LogLateCounts {
                 for (MatchSample row : MatchSampleRepository.listNewPositiveRows(monitor.getId(), floor, from,
                         node, seenId(prior, node))) {
                     // The main read includes its lower bound and the probe includes its upper bound.
-                    if (row.sampleTime().isBefore(from)) {
+                    if (row.sampleTime().isBefore(from) && currentDefinition.test(row)) {
                         backlogged.add(row);
                     }
                 }
@@ -128,6 +146,7 @@ public final class LogLateCounts {
                     LogEventsEvaluator.countedFrom(monitor, Instant.ofEpochSecond(queryStart)), from);
             for (MatchSample row : older) {
                 if (row.sampleTime().isBefore(from) && row.id() != null && !loaded.contains(row.id())
+                        && currentDefinition.test(row)
                         && (row.id() <= seenId(current, row.nodeId())
                         || !current.containsKey(row.nodeId()) && !probe.contains(row.nodeId()))) {
                     history.add(row);
@@ -135,7 +154,7 @@ public final class LogLateCounts {
             }
         }
         if (history.size() > rows.size()) {
-            history.sort(Comparator.comparing(MatchSample::nodeId).thenComparing(MatchSample::sampleTime)
+            history.sort(Comparator.comparing(MatchSample::nodeId).thenComparing(MatchSample::coverageTime)
                     .thenComparing(MatchSample::id, Comparator.nullsFirst(Comparator.naturalOrder())));
         }
         LogWindowCount.Windows updated = LogWindowCount.judge(history, length, firstEnd, through, first, now, allowance);
@@ -156,7 +175,7 @@ public final class LogLateCounts {
                 continue;
             }
             Seen seen = prior.get(row.nodeId());
-            if (seen != null && seen.id() > 0 && seen.second() >= firstSecond) {
+            if (seen != null && seen.id() > 0 && seen.coveredSecond() >= firstSecond) {
                 probe.remove(row.nodeId());
             } else if (row.id() != null) {
                 // A writer's first observed row or return to the normal range may follow an

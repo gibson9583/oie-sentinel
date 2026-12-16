@@ -33,6 +33,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 
+import org.apache.ibatis.exceptions.PersistenceException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -46,6 +47,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.mirth.connect.model.Channel;
 import com.mirth.connect.model.ServerEvent;
 import com.mirth.connect.server.controllers.ChannelController;
+import com.mirth.connect.server.controllers.ConfigurationController;
 import com.mirth.connect.server.controllers.ControllerFactory;
 import com.mirth.connect.server.controllers.EngineController;
 import com.mirth.connect.server.controllers.EventController;
@@ -56,6 +58,7 @@ import org.openintegrationengine.plugins.sentinel.server.engine.ScopeResolver;
 import org.openintegrationengine.plugins.sentinel.server.log.LogMatchTestDatabase;
 import org.openintegrationengine.plugins.sentinel.server.log.LogNotifications;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
+import org.openintegrationengine.plugins.sentinel.shared.SentinelServletInterface;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertEvent;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertKind;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertStatus;
@@ -172,6 +175,36 @@ class LogMonitorServiceTest {
         assertNotNull(MonitorService.create(logMonitor("Each", "{\"condition\":\"EACH\",\"outcome\":\"NOTIFICATION\","
                 + "\"windowSeconds\":60}"), 99).getId(), "each occurrence as a notification has no window to check");
         assertNotNull(MonitorService.create(logMonitor("Fits", "{\"windowSeconds\":120}"), 99).getId());
+    }
+
+    @Test
+    void anUnreadableWindowBoundBlocksSavesAndImportButNotEachOccurrence() throws Exception {
+        database.setting("evaluator.interval.seconds", 120);
+        String validWindow = "{\"windowSeconds\":120}";
+        String shortWindow = "{\"windowSeconds\":60}";
+        Monitor existing = MonitorService.create(logMonitor("Existing", validWindow), 99);
+        ObjectNode document = MonitorIdentityDatabaseTestSupport.document();
+        document.putArray("monitors").add(logEntry("Existing", shortWindow));
+        when(ConfigurationController.getInstance().getProperty(
+                SentinelServletInterface.PLUGIN_POINT, "evaluator.interval.seconds")).thenReturn(null);
+        try (var connection = database.connection(); var sql = connection.createStatement()) {
+            sql.execute("RENAME TABLE CONFIGURATION TO unavailable_settings");
+            try {
+                assertThrows(PersistenceException.class,
+                        () -> MonitorService.create(logMonitor("Short while unavailable", shortWindow), 99));
+                assertThrows(PersistenceException.class,
+                        () -> MonitorService.update(existing.getId(), logMonitor("Existing", shortWindow), 99));
+                assertThrows(PersistenceException.class, () -> ExportImportService.importDocument(document, 99));
+                assertEquals(validWindow, MonitorRepository.getMonitor(existing.getId()).getConfigJson());
+                assertNotNull(MonitorService.create(logMonitor("Each",
+                        "{\"condition\":\"EACH\",\"outcome\":\"NOTIFICATION\",\"windowSeconds\":1}"), 99).getId());
+            } finally {
+                sql.execute("RENAME TABLE unavailable_settings TO CONFIGURATION");
+            }
+        }
+        assertThrows(IllegalArgumentException.class,
+                () -> MonitorService.create(logMonitor("Still short", shortWindow), 99));
+        assertNotNull(MonitorService.create(logMonitor("Fits after recovery", validWindow), 99).getId());
     }
 
     @Test

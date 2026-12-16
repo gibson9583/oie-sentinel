@@ -236,9 +236,10 @@ class LogPersistenceTest {
         assertEquals(NOW.plusSeconds(1), read.getResolvedTime());
         assertTrue(read.isProblemPending());
         assertFalse(read.isResolutionPending());
-        assertEquals(List.of(notification.getId()),
-                AlertEventRepository.listPendingProblemAlertEvents().stream().map(AlertEvent::getId)
-                        .filter(notification.getId()::equals).toList(), "the outbox pass sees a pending notification");
+        assertEquals(notification.getId().longValue(), AlertEventRepository.latestPendingNotificationId());
+        assertEquals(List.of(notification.getId()), ids(
+                AlertEventRepository.listPendingNotificationAlertEvents(0, notification.getId(), 1)));
+        assertFalse(ids(AlertEventRepository.listPendingProblemAlertEvents()).contains(notification.getId()));
 
         AlertEventFilter filter = new AlertEventFilter();
         filter.setPageSize(25);

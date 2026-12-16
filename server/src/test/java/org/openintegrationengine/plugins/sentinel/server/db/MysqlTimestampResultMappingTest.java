@@ -83,7 +83,7 @@ class MysqlTimestampResultMappingTest {
         List<Query> queries = new ArrayList<>();
         add(queries, MONITOR, "getMonitor", "listMonitors");
         add(queries, ALERT, "getAlertEvent", "listAlertEvents", "listRecentAlertEvents",
-                "listPendingProblemAlertEvents", "listPendingResolvedAlertEvents");
+                "listPendingProblemAlertEvents", "listPendingResolvedAlertEvents", "listPendingNotificationAlertEvents");
         add(queries, TRIGGER, "getTriggerState", "listTriggerStatesByMonitor");
         add(queries, SAMPLE, "listActivitySamples");
         add(queries, TREND, "listActivityTrendSince");

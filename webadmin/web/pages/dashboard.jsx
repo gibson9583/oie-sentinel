@@ -133,10 +133,10 @@ function ProblemInline({ problem, channelNameOf, onBack }) {
     const detail = useApi(() => getProblem(problem.id), [problem.id]);
     // Re-read on the page's own cadence, so a detail the server stopped disclosing drops its matched lines.
     React.useEffect(() => {
-        const id = setInterval(() => { if (shouldPoll()) detail.refresh(); }, REFRESH_MS);
+        const id = setInterval(() => { if (shouldPoll()) detail.refreshIfIdle(); }, REFRESH_MS);
         return () => clearInterval(id);
-    }, [detail.refresh]);
-    const d = detail.data;
+    }, [detail.refreshIfIdle]);
+    const d = detail.data?.event?.id === problem.id ? detail.data : null;
     const ev = (d && d.event) || problem;
     const dispatches = (d && d.dispatches) || [];
     const typeMeta = d && MONITOR_TYPE_META[d.monitorType];
@@ -408,7 +408,7 @@ export function DashboardPage() {
             </div>
 
             {selected ? (
-                <ProblemInline problem={selected} channelNameOf={channelNameOf}
+                <ProblemInline key={selected.id} problem={selected} channelNameOf={channelNameOf}
                     onBack={() => setSelected(null)} />
             ) : (
                 <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-start' }}>

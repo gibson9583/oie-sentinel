@@ -454,7 +454,7 @@ export function ProblemsPage() {
     return (
         <div className="sn-problems">
             {detailId != null ? (
-                <ProblemDetailPane id={detailId}
+                <ProblemDetailPane key={detailId} id={detailId}
                     onBack={() => setDetailId(null)}
                     onChanged={() => load(true)} />
             ) : null}
@@ -568,36 +568,53 @@ function RunbookLink({ url }) {
 
 function ProblemDetailPane({ id, onBack, onChanged }) {
     const userNameOf = useUsernames();
-    const [detail, setDetail] = React.useState(null);
+    const [answer, setDetail] = React.useState(null);
     const [error, setError] = React.useState(null);
-    const seqRef = React.useRef(0);
+    const activeRef = React.useRef(null);
+    const pendingRef = React.useRef(null);
     // One 'info' toast per failure streak (host warn toasts are modals).
     const failStreakRef = React.useRef(false);
 
     const load = React.useCallback(async (background) => {
-        const seq = ++seqRef.current;
+        const view = activeRef.current;
+        if (!view || view.id !== id || (background && view.request)) return;
+        const request = {};
+        view.request = request;
         try {
             const d = await getProblem(id);
-            if (seq !== seqRef.current) return;
+            if (activeRef.current !== view || view.request !== request) return;
             setDetail(d);
             setError(null);
             failStreakRef.current = false;
         } catch (e) {
-            if (seq !== seqRef.current) return;
+            if (activeRef.current !== view || view.request !== request) return;
             if (background) {
                 if (!failStreakRef.current) toast(`Problem refresh failed: ${errText(e)}`, 'info');
                 failStreakRef.current = true;
             }
             setError(errText(e));
+        } finally {
+            if (view.request === request) view.request = null;
         }
     }, [id]);
 
-    React.useEffect(() => { setDetail(null); setError(null); load(false); }, [load]);
+    React.useEffect(() => {
+        activeRef.current = { id, request: null };
+        failStreakRef.current = false;
+        setDetail(null);
+        setError(null);
+        load(false);
+        return () => {
+            activeRef.current = null;
+            if (pendingRef.current) pendingRef.current();
+        };
+    }, [id, load]);
     React.useEffect(() => {
         const t = setInterval(() => { if (pollGate()) load(true); }, POLL_MS);
         return () => clearInterval(t);
     }, [load]);
 
+    const detail = answer?.event?.id === id ? answer : null;
     const ev = (detail && detail.event) || {};
     /* Matched lines and the action buttons come only from a successful current
        read. After a failed refresh the earlier detail stays on screen for its
@@ -607,7 +624,6 @@ function ProblemDetailPane({ id, onBack, onChanged }) {
        was read. When a refresh fails the question is withdrawn, and a confirm that
        still arrives is dropped, so nothing is sent for a problem the user may no
        longer see. */
-    const pendingRef = React.useRef(null);
     const currentRef = React.useRef(false);
     currentRef.current = current;
     React.useEffect(() => { if (!current && pendingRef.current) pendingRef.current(); }, [current]);
@@ -617,12 +633,14 @@ function ProblemDetailPane({ id, onBack, onChanged }) {
     /* Both actions confirm and collect their comment in ONE dialog
        (confirmWithComment) — no inline input, no second popup. */
     const doAck = async () => {
+        const view = activeRef.current;
         const comment = await confirmWithComment({
             title: 'Acknowledge Problem',
             message: `Acknowledge "${ev.message || `problem #${ev.id}`}"?`,
             okLabel: 'Acknowledge',
             cancelRef: pendingRef,
         });
+        if (activeRef.current !== view) return;
         pendingRef.current = null;
         if (comment == null || !currentRef.current) return;
         try {
@@ -635,6 +653,7 @@ function ProblemDetailPane({ id, onBack, onChanged }) {
     };
 
     const doResolve = async () => {
+        const view = activeRef.current;
         const comment = await confirmWithComment({
             title: 'Resolve Problem',
             message: `Manually resolve "${ev.message || `problem #${ev.id}`}"? The monitor will re-open it if the condition recurs.`,
@@ -642,6 +661,7 @@ function ProblemDetailPane({ id, onBack, onChanged }) {
             danger: true,
             cancelRef: pendingRef,
         });
+        if (activeRef.current !== view) return;
         pendingRef.current = null;
         if (comment == null || !currentRef.current) return;
         try {

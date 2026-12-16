@@ -22,9 +22,9 @@ import org.openintegrationengine.plugins.sentinel.server.log.LogMatchFlushJob;
  * node's counts), its {@code until} and its {@code written}. The keys
  * {@code until} and {@code written} are not seconds.
  */
-record LogCountRow(boolean hasSeconds, Long until, Long written, long firstSecond) {
+record LogCountRow(boolean hasSeconds, Long until, Long written, long firstSecond, long lastSecond) {
 
-    private static final LogCountRow NONE = new LogCountRow(false, null, null, Long.MAX_VALUE);
+    private static final LogCountRow NONE = new LogCountRow(false, null, null, Long.MAX_VALUE, Long.MIN_VALUE);
 
     /**
      * Reads count rows' JSON without Jackson's shared table of field names.
@@ -46,7 +46,11 @@ record LogCountRow(boolean hasSeconds, Long until, Long written, long firstSecon
         String nodeId = rows.get(i).nodeId();
         long pairs = 0;
         for (int j = i; j < rows.size() && rows.get(j).nodeId().equals(nodeId); j++) {
-            String json = rows.get(j).secondCounts();
+            MatchSample row = rows.get(j);
+            if (row.matchCount() == 0) {
+                continue;
+            }
+            String json = row.secondCounts();
             for (int c = 0; json != null && c < json.length(); c++) {
                 if (json.charAt(c) == ':') {
                     pairs++;
@@ -58,12 +62,15 @@ record LogCountRow(boolean hasSeconds, Long until, Long written, long firstSecon
 
     /** @param node where the per-second counts from {@code from} up to {@code to} go, or {@code null} */
     static LogCountRow read(MatchSample row, LogWindowNodeCounts node, long from, long to) {
-        if (row.secondCounts() == null || row.secondCounts().isBlank()) {
+        String counts = row.secondCounts();
+        if (counts == null || counts.isBlank()
+                || row.matchCount() == 0 && !counts.contains(LogMatchFlushJob.UNTIL)
+                && !counts.contains(LogMatchFlushJob.WRITTEN)) {
             return NONE;
         }
         JsonNode stored;
         try {
-            stored = COUNT_ROWS.readTree(row.secondCounts());
+            stored = COUNT_ROWS.readTree(counts);
         } catch (Exception unreadable) {
             return NONE;
         }
@@ -76,9 +83,11 @@ record LogCountRow(boolean hasSeconds, Long until, Long written, long firstSecon
         long total = 0L;
         boolean seconds = true;
         long firstSecond = Long.MAX_VALUE;
+        long lastSecond = Long.MIN_VALUE;
         for (Iterator<Map.Entry<String, JsonNode>> fields = stored.fields(); fields.hasNext(); ) {
             Map.Entry<String, JsonNode> field = fields.next();
-            if (LogMatchFlushJob.UNTIL.equals(field.getKey()) || LogMatchFlushJob.WRITTEN.equals(field.getKey())) {
+            if (LogMatchFlushJob.UNTIL.equals(field.getKey()) || LogMatchFlushJob.WRITTEN.equals(field.getKey())
+                    || MatchSample.COVERED_THROUGH.equals(field.getKey()) || MatchSample.DEFINITION.equals(field.getKey())) {
                 continue;
             }
             long second;
@@ -93,6 +102,7 @@ record LogCountRow(boolean hasSeconds, Long until, Long written, long firstSecon
             if (second >= from && second < to) {
                 if (matches > 0) {
                     firstSecond = Math.min(firstSecond, second);
+                    lastSecond = Math.max(lastSecond, second);
                 }
                 if (node != null) {
                     node.add(second, matches);
@@ -103,7 +113,8 @@ record LogCountRow(boolean hasSeconds, Long until, Long written, long firstSecon
         if (!seconds && node != null) {
             node.truncate(mark);
         }
-        return new LogCountRow(seconds, until, written, seconds ? firstSecond : Long.MAX_VALUE);
+        return new LogCountRow(seconds, until, written, seconds ? firstSecond : Long.MAX_VALUE,
+                seconds ? lastSecond : Long.MIN_VALUE);
     }
 
     private static Long longValue(JsonNode value) {
@@ -116,7 +127,7 @@ record LogCountRow(boolean hasSeconds, Long until, Long written, long firstSecon
      * which is then within a second of the write.
      */
     long writtenAt(MatchSample row) {
-        long at = row.sampleTime().toEpochMilli();
+        long at = row.coverageTime().toEpochMilli();
         return written != null ? Math.max(written, at) : at;
     }
 
@@ -127,6 +138,6 @@ record LogCountRow(boolean hasSeconds, Long until, Long written, long firstSecon
      * when newest).
      */
     long lostUntil(MatchSample row, MatchSample after) {
-        return until != null ? until : (after != null ? after : row).sampleTime().toEpochMilli();
+        return until != null ? until : (after != null ? after : row).coverageTime().toEpochMilli();
     }
 }

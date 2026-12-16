@@ -7,6 +7,7 @@ package org.openintegrationengine.plugins.sentinel.server.engine;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.function.Supplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,17 +69,22 @@ final class LogMonitorEvaluation {
     private LogMonitorEvaluation() {
     }
 
-    static void evaluate(Monitor monitor, Instant now, LeaseFence fence, SentinelSettings settings) {
+    static void evaluate(Monitor monitor, Instant now, LeaseFence fence, Supplier<SentinelSettings> settings) {
         LogEventsConfig config = LogEventsConfig.lenient(monitor.getId(), monitor.getConfigJson());
         if (config != null && config.notifiesEachOccurrence()) {
             resolveLeftoverProblem(monitor, now, fence);
+            return;
+        }
+        SentinelSettings windowSettings = settings.get();
+        if (windowSettings == null) {
+            TriggerEvaluatorJob.stillOpen(monitor, ProblemSubject.server(), now, fence);
             return;
         }
         // Its value JSON says where the previous window ended.
         TriggerState prior = ProblemSubject.server().loadTriggerState(monitor.getId(), null);
         EvaluationOutcome outcome;
         try {
-            outcome = LogEventsEvaluator.evaluate(monitor, now, settings, prior);
+            outcome = LogEventsEvaluator.evaluate(monitor, now, windowSettings, prior);
         } catch (VirtualMachineError fatal) {
             throw fatal;
         } catch (Throwable failure) {

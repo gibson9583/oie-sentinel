@@ -14,6 +14,8 @@ import java.util.Map;
 import java.util.PrimitiveIterator;
 import java.util.Set;
 import java.util.function.Predicate;
+import java.util.TreeMap;
+import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,9 +69,9 @@ import org.openintegrationengine.plugins.sentinel.shared.model.TriggerState;
  * is INSUFFICIENT_DATA, which neither opens nor clears. Each occurrence, as a
  * problem, is "at least 1".</p>
  *
- * <p>Rows written before the monitor was last saved are left out, and so are
- * seconds before the save: saving starts the count afresh, so lines the old
- * definition matched never count under the new one. A window is complete
+ * <p>Rows for a prior definition are left out, and so are seconds before the
+ * save. Older rows without a definition marker are filtered by their coverage time.
+ * Saving starts the count afresh. A window is complete
  * only once a node's rows cover it from its start, so after a save a window
  * must pass before a low count is evidence.</p>
  *
@@ -108,7 +110,7 @@ public final class LogEventsEvaluator {
 
     /** {@link #evaluate(Monitor, Instant, SentinelSettings)} with the stored settings. */
     public static EvaluationOutcome evaluate(Monitor monitor, Instant now) {
-        return evaluate(monitor, now, SettingsService.get());
+        return evaluate(monitor, now, SettingsService.readLogWindowSettings());
     }
 
     /** {@link #evaluate(Monitor, Instant, SentinelSettings, TriggerState)} with no previous evaluation. */
@@ -154,7 +156,16 @@ public final class LogEventsEvaluator {
         long base = since != null ? Math.min(since, newestLast) : newestLast;
         base = Math.max(base, newestLast - retention);
         Instant from = countedFrom(monitor, Instant.ofEpochSecond(base - length - allowance));
-        List<MatchSample> rows = MatchSampleRepository.listCountRows(monitor.getId(), from, now);
+        // An indexed row may commit while this read waits for a connection.
+        // Its index can be later than the tick even when it covers older seconds.
+        List<MatchSample> rows = MatchSampleRepository.listCountRows(monitor.getId(), from, null);
+        String definition = LogEventsConfig.definitionKey(monitor);
+        Predicate<MatchSample> currentDefinition = row -> row.definitionKey() != null
+                ? definition.equals(row.definitionKey()) : saved == null || !row.coverageTime().isBefore(saved);
+        Predicate<MatchSample> eligible = row -> !row.coverageTime().isAfter(now) && currentDefinition.test(row);
+        if (rows.stream().anyMatch(eligible.negate())) {
+            rows = rows.stream().filter(eligible).toList();
+        }
         Instant end = LogWindowCount.end(rows, now, collectorSeconds);
         if (end == null && previous == null) {
             return nothingNew(config, length, now.getEpochSecond(), saved);
@@ -184,7 +195,7 @@ public final class LogEventsEvaluator {
             late.observe(rows);
             if (previous != null) {
                 LogLateCounts.Breach replay = late.find(monitor, rows, from, active, previous,
-                        length, first, cutoff, now, allowance, threshold);
+                        length, first, cutoff, now, allowance, threshold, currentDefinition);
                 if (replay != null && (decision == null || !Boolean.TRUE.equals(decision.breached())
                         || replay.windows().count(replay.end()) > windows.count(decision.end()))) {
                     windows = replay.windows();
@@ -229,12 +240,8 @@ public final class LogEventsEvaluator {
         }
         value.put("verdict", breached == null ? "INSUFFICIENT_DATA" : breached ? "BREACH" : "OK");
         if (config.includeMatches()) {
-            LogWindowCount.Windows decidingWindows = windows;
             value.set("matches", recentMatches(monitor.getId(), byNode, windowStart, windowEnd,
-                    countedFrom(monitor, windowStart.minusSeconds(allowance)),
-                    windows.rowsHoldingTheWindowEndBy(decidingEnd), now,
-                    sample -> decidingWindows.countsRow(sample.nodeId(), sample.sampleTime(), sample.matchCount(),
-                            decidingEnd)));
+                    countedFrom(monitor, windowStart.minusSeconds(allowance)), windows, now));
         }
         if (late != null) {
             late.write(value, active, now.getEpochSecond());
@@ -409,8 +416,7 @@ public final class LogEventsEvaluator {
     /**
      * Where the counted rows start: the window's start, or the monitor's last
      * save (its updated time, which a create sets too) when that is later.
-     * Assumes the nodes' clocks agree with the one that served the save to
-     * within a collector interval.
+     * Collectors stamp new-definition rows no earlier than the stored save.
      */
     static Instant countedFrom(Monitor monitor, Instant from) {
         Instant saved = monitor.getUpdatedTime();
@@ -424,49 +430,102 @@ public final class LogEventsEvaluator {
     }
 
     /**
-     * The newest lines in the window across all nodes, oldest first. Each
-     * node's newest rows with lines hold its newest lines, so reading that
-     * many rows per node with matches is enough. A line outside the window,
-     * from a row that straddles its start or its end, is left out, and so
-     * are the lines of a row the window doesn't count (a row without
-     * per-second counts whose span the window doesn't hold).
-     *
-     * @param counted whether the window counts a row's lines
+     * The newest lines in the window across all nodes, oldest first. Usually
+     * the newest sample rows per node suffice. For a delayed row indexed by
+     * its matches, use the deciding count rows directly: a row can have
+     * matches inside the window even when its index time falls after it.
      */
     private static ArrayNode recentMatches(int monitorId, Map<String, Long> perNode, Instant start, Instant end,
-            Instant from, Map<String, Instant> toByNode, Instant now, Predicate<MatchSample> counted) {
+            Instant from, LogWindowCount.Windows windows, Instant now) {
         List<JsonNode> lines = new ArrayList<>();
-        for (Map.Entry<String, Long> node : perNode.entrySet()) {
-            if (node.getValue() <= 0) {
+        Map<String, Instant> toByNode = windows.rowsHoldingTheWindowEndBy(end.getEpochSecond());
+        Map<String, List<MatchSample>> counted = windows.countRows().stream()
+                .filter(row -> row.matchCount() > 0 && perNode.getOrDefault(row.nodeId(), 0L) > 0)
+                .collect(Collectors.groupingBy(MatchSample::nodeId, TreeMap::new, Collectors.toList()));
+        for (Map.Entry<String, List<MatchSample>> node : counted.entrySet()) {
+            List<MatchSample> countRows = node.getValue();
+            if (countRows.stream().anyMatch(row -> row.coveredThrough() != null)) {
+                lines.addAll(recentMatchesById(monitorId, countRows, start, end, windows));
                 continue;
             }
-            // Rows after the node's first row at or past the window's end hold no line of it.
+
             Instant to = toByNode.getOrDefault(node.getKey(), now);
-            for (MatchSample sample : MatchSampleRepository.listRecentSamples(
-                    monitorId, node.getKey(), from, to, LogMatchCounter.MAX_SAMPLES)) {
-                if (!counted.test(sample)) {
-                    continue;
-                }
-                try {
-                    JsonNode stored = Json.mapper().readTree(sample.samplesJson());
-                    if (stored != null && stored.isArray()) {
-                        for (JsonNode line : stored) {
-                            Instant time = lineTime(line);
-                            if (!time.isBefore(start) && time.isBefore(end)) {
-                                lines.add(line);
-                            }
-                        }
-                    }
-                } catch (Exception e) {
-                    log.debug("Skipping unreadable matched lines in match sample {}", sample.id(), e);
+            List<MatchSample> samples = MatchSampleRepository.listRecentSamples(monitorId, node.getKey(),
+                    from, to, LogMatchCounter.MAX_SAMPLES);
+            Set<Long> observed = countRows.stream().map(MatchSample::id).collect(Collectors.toSet());
+            // The detail read can see a concurrent commit or an indexed row
+            // from an old definition. Only display the deciding count snapshot.
+            if (samples.stream().anyMatch(row -> !observed.contains(row.id()))) {
+                lines.addAll(recentMatchesById(monitorId, countRows, start, end, windows));
+                continue;
+            }
+            for (MatchSample sample : samples) {
+                if (windows.countsRow(sample.nodeId(), sample.sampleTime(), sample.matchCount(), end.getEpochSecond())) {
+                    addLines(lines, sample, start, end);
                 }
             }
         }
+        keepNewest(lines);
+        ArrayNode newest = Json.mapper().createArrayNode();
+        lines.forEach(newest::add);
+        return newest;
+    }
+
+    private record SampleCandidate(long id, Instant latestPossibleMatch) {
+    }
+
+    private static List<JsonNode> recentMatchesById(int monitorId, List<MatchSample> rows,
+            Instant start, Instant end, LogWindowCount.Windows windows) {
+        List<SampleCandidate> candidates = new ArrayList<>();
+        long last = end.getEpochSecond();
+        for (MatchSample row : rows) {
+            if (row.id() == null || !windows.countsRow(row.nodeId(), row.coverageTime(), row.matchCount(), last)) {
+                continue;
+            }
+            LogCountRow counts = LogCountRow.read(row, null, start.getEpochSecond(), last);
+            if (!counts.hasSeconds() || counts.lastSecond() != Long.MIN_VALUE) {
+                long latest = counts.hasSeconds() ? counts.lastSecond() : last - 1;
+                candidates.add(new SampleCandidate(row.id(), Instant.ofEpochSecond(latest + 1).minusMillis(1)));
+            }
+        }
+        candidates.sort(Comparator.comparing(SampleCandidate::latestPossibleMatch).thenComparing(SampleCandidate::id)
+                .reversed());
+        List<JsonNode> lines = new ArrayList<>();
+        int limit = LogMatchCounter.MAX_SAMPLES;
+        for (int i = 0; i < candidates.size(); i += limit) {
+            if (lines.size() == limit && candidates.get(i).latestPossibleMatch().isBefore(lineTime(lines.get(0)))) {
+                break;
+            }
+            List<Long> ids = candidates.subList(i, Math.min(i + limit, candidates.size())).stream()
+                    .map(SampleCandidate::id).toList();
+            for (MatchSample sample : MatchSampleRepository.listSamplesById(monitorId, ids)) {
+                addLines(lines, sample, start, end);
+            }
+            keepNewest(lines);
+        }
+        return lines;
+    }
+
+    private static void addLines(List<JsonNode> lines, MatchSample sample, Instant start, Instant end) {
+        try {
+            JsonNode stored = Json.mapper().readTree(sample.samplesJson());
+            if (stored != null && stored.isArray()) {
+                for (JsonNode line : stored) {
+                    Instant time = lineTime(line);
+                    if (!time.isBefore(start) && time.isBefore(end)) {
+                        lines.add(line);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.debug("Skipping unreadable matched lines in match sample {}", sample.id(), e);
+        }
+    }
+
+    private static void keepNewest(List<JsonNode> lines) {
         // Stable, so lines with the same millisecond keep their stored order.
         lines.sort(Comparator.comparing(LogEventsEvaluator::lineTime));
-        ArrayNode newest = Json.mapper().createArrayNode();
-        lines.subList(Math.max(0, lines.size() - LogMatchCounter.MAX_SAMPLES), lines.size()).forEach(newest::add);
-        return newest;
+        lines.subList(0, Math.max(0, lines.size() - LogMatchCounter.MAX_SAMPLES)).clear();
     }
 
     /** An unreadable time sorts first, so it is the first dropped. */

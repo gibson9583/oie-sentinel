@@ -5,9 +5,11 @@
  */
 package org.openintegrationengine.plugins.sentinel.server.db;
 
+import java.io.StringReader;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -15,6 +17,8 @@ import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonParser;
 import com.mirth.connect.server.util.SqlConfig;
 
 /**
@@ -30,7 +34,11 @@ import com.mirth.connect.server.util.SqlConfig;
 public final class MatchSampleRepository {
 
     private static final String NAMESPACE = "Sentinel";
+    private static final String DEFINITION_PREFIX = "{\"" + MatchSample.DEFINITION + "\":\"";
     private static final Logger log = LoggerFactory.getLogger(MatchSampleRepository.class);
+    // Reading the field after metadata can touch a numeric second key.
+    private static final JsonFactory METADATA = JsonFactory.builder()
+            .disable(JsonFactory.Feature.CANONICALIZE_FIELD_NAMES).build();
 
     private MatchSampleRepository() {
     }
@@ -71,7 +79,8 @@ public final class MatchSampleRepository {
      * retention allows. Kept simple on purpose; if that read shows up, keep a
      * running total per node instead.</p>
      *
-     * @return rows ordered by node id, then sample time, with
+     * @param to the inclusive upper index time, or {@code null} to read all rows after the lower bound
+     * @return rows ordered by node id, then coverage time, with
      *         {@code samplesJson} left {@code null}; never {@code null}
      * @throws RepositoryException on persistence failure
      */
@@ -93,17 +102,47 @@ public final class MatchSampleRepository {
             List<Map<String, Object>> rows = SqlConfig.getInstance().getSqlSessionManager()
                     .selectList(stmt("listMatchSampleCounts"), params);
             List<MatchSample> samples = new ArrayList<>(rows.size());
+            boolean reindexed = false;
             for (Map<String, Object> row : rows) {
                 Object sampleTime = row.get("sample_time");
+                String counts = (String) row.get("second_counts");
+                CountMetadata metadata = countMetadata(counts);
+                reindexed |= metadata.coveredThrough() != null;
                 samples.add(new MatchSample(((Number) row.get("id")).longValue(), (String) row.get("node_id"), monitorId, null,
                         sampleTime != null ? ((Timestamp) sampleTime).toInstant() : null,
                         toLong(row.get("match_count")), null, toBoolean(row.get("complete")),
-                        (String) row.get("second_counts")));
+                        counts, metadata.coveredThrough(), metadata.definition()));
+            }
+            if (reindexed) {
+                samples.sort(Comparator.comparing(MatchSample::nodeId).thenComparing(MatchSample::coverageTime)
+                        .thenComparing(MatchSample::id));
             }
             return samples;
         } catch (Exception e) {
             log.error("Failed to list match counts for monitor {} from {} to {}", monitorId, from, to, e);
             throw new RepositoryException(e);
+        }
+    }
+
+    private record CountMetadata(String definition, Instant coveredThrough) {
+        private static final CountMetadata LEGACY = new CountMetadata(null, null);
+    }
+
+    private static CountMetadata countMetadata(String counts) {
+        if (counts == null || !counts.startsWith(DEFINITION_PREFIX)) {
+            return CountMetadata.LEGACY;
+        }
+        // The writer puts metadata before the per-second keys. Read only those
+        // fields here; the window judge parses the counts when it needs them.
+        try (JsonParser parser = METADATA.createParser(new StringReader(counts))) {
+            parser.nextToken();
+            parser.nextFieldName();
+            String definition = parser.nextTextValue();
+            Instant coveredThrough = MatchSample.COVERED_THROUGH.equals(parser.nextFieldName())
+                    ? Instant.parse(parser.nextTextValue()) : null;
+            return new CountMetadata(definition, coveredThrough);
+        } catch (Exception unreadable) {
+            return CountMetadata.LEGACY;
         }
     }
 
@@ -128,6 +167,18 @@ public final class MatchSampleRepository {
             return samples;
         } catch (Exception e) {
             log.error("Failed to list recent match samples for monitor {} on node {}", monitorId, nodeId, e);
+            throw new RepositoryException(e);
+        }
+    }
+
+    /** Reads matched lines from a small batch of count rows already seen by the evaluator. */
+    public static List<MatchSample> listSamplesById(int monitorId, List<Long> ids) {
+        try {
+            List<Map<String, Object>> rows = SqlConfig.getInstance().getSqlSessionManager()
+                    .selectList(stmt("listMatchSamplesById"), Map.of("monitorId", monitorId, "ids", ids));
+            return rows.stream().map(MatchSampleRepository::toSample).toList();
+        } catch (Exception e) {
+            log.error("Failed to list matched lines for monitor {}", monitorId, e);
             throw new RepositoryException(e);
         }
     }

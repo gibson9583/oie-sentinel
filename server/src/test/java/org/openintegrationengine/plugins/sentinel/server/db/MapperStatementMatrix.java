@@ -314,6 +314,10 @@ final class MapperStatementMatrix {
                 assertEquals(List.of("node-a=3@" + base, "node-a=5000@" + Timestamp.from(base.toInstant().plusSeconds(2)),
                         "node-b=0@" + Timestamp.from(base.toInstant().plusSeconds(1))), counts(nodes),
                         vendor + " heartbeat rows by node then time, inclusive range");
+                Map<String, Object> openRange = new HashMap<>(range);
+                openRange.remove("to");
+                assertEquals(counts(nodes), counts(session.selectList("Sentinel.listMatchSampleCounts", openRange)),
+                        vendor + " same heartbeat rows from the lower bound without an upper bound");
                 assertTrue(nodes.get(0).get("sample_time") instanceof Timestamp, vendor + " sample_time type");
                 assertEquals(Arrays.asList(oneSecond, largeSeconds, null),
                         nodes.stream().map(row -> row.get("second_counts")).toList(),
@@ -341,6 +345,12 @@ final class MapperStatementMatrix {
                 assertEquals(1, session.selectList("Sentinel.listRecentMatchSamples", recent).size(), vendor + " limit");
                 recent.put("nodeId", "node-b");
                 assertEquals(List.of(), session.selectList("Sentinel.listRecentMatchSamples", recent), vendor);
+
+                List<Map<String, Object>> matchedById = session.selectList("Sentinel.listMatchSamplesById",
+                        Map.of("monitorId", seed.monitorId(), "ids", List.of(
+                                nodes.get(0).get("id"), nodes.get(1).get("id"), nodes.get(2).get("id"), first.get("id"))));
+                assertEquals(List.of("[]", large), matchedById.stream().map(row -> row.get("samples_json")).toList(),
+                        vendor + " only count rows in the snapshot that have matched lines");
 
                 Map<String, Object> prune = new HashMap<>();
                 prune.put("cutoff", Timestamp.from(base.toInstant().plusSeconds(2)));
@@ -633,6 +643,25 @@ final class MapperStatementMatrix {
                                 database.vendor() + " false outbox flag " + flag + "=" + value);
                     }
                 }
+                Map<String, Object> first = parameters(seed);
+                first.put("event_kind", "NOTIFICATION");
+                first.put("status", "RESOLVED");
+                session.insert("Sentinel.insertAlertEvent", first);
+                long firstId = ((Number) first.get("id")).longValue();
+                Map<String, Object> second = new HashMap<>(first);
+                second.remove("id");
+                session.insert("Sentinel.insertAlertEvent", second);
+                long secondId = ((Number) second.get("id")).longValue();
+                assertEquals(secondId, ((Number) session.selectOne("Sentinel.latestPendingNotificationId")).longValue());
+                String page = "Sentinel.listPendingNotificationAlertEvents";
+                List<Map<String, Object>> firstPage = session.selectList(page,
+                        Map.of("after", 0L, "through", secondId, "limit", 1));
+                assertEquals(List.of(firstId), firstPage.stream().map(row -> ((Number) row.get("id")).longValue()).toList());
+                List<Map<String, Object>> secondPage = session.selectList(page,
+                        Map.of("after", firstId, "through", secondId, "limit", 1));
+                assertEquals(List.of(secondId), secondPage.stream().map(row -> ((Number) row.get("id")).longValue()).toList());
+                assertEquals("NOTIFICATION", secondPage.get(0).get("event_kind"));
+                assertEquals(1, session.selectList("Sentinel.listPendingProblemAlertEvents").size());
             } finally {
                 session.rollback();
                 connection.rollback();
@@ -757,6 +786,13 @@ final class MapperStatementMatrix {
                 Map<String, Object> parameters = parameters(seed);
                 if ("Sentinel.listMatchSampleCounts".equals(statementId)) {
                     parameters.put("after", 0L);
+                }
+                if ("Sentinel.listPendingNotificationAlertEvents".equals(statementId)) {
+                    parameters.put("after", 0L);
+                    parameters.put("through", Long.MAX_VALUE);
+                }
+                if ("Sentinel.listMatchSamplesById".equals(statementId)) {
+                    parameters.put("ids", List.of(0L));
                 }
                 avoidDestructiveFixtureDeletes(statementId, parameters);
                 MappedStatement statement = sessions.getConfiguration().getMappedStatement(statementId);
