@@ -52,6 +52,27 @@ class LogMatcherThreadTest {
     }
 
     @Test
+    void anchorsApplyToEachFieldAndAnEventMatchingBothCountsOnce() {
+        LogMatcherThread matcher = new LogMatcherThread(queue, counter, new MirthLog4jFilter(), System::nanoTime);
+        queue.setGate(counter.refresh(List.of(
+                LogMatchCounterTest.monitor(1, "{\"pattern\":\"^Error converting HTTP request[.]$\"}"),
+                LogMatchCounterTest.monitor(2, "{\"pattern\":\"^java[.]net[.]SocketTimeoutException\"}"),
+                LogMatchCounterTest.monitor(3, "{\"pattern\":\"request\",\"includeMatches\":true}"),
+                LogMatchCounterTest.monitor(4, "{\"pattern\":\"(?s)Error.*SocketTimeoutException\"}"))));
+        queue.offer(LogQueueTest.event(Level.ERROR, "http", "Error converting HTTP request.",
+                new SocketTimeoutException("request timed out")));
+        assertEquals(1, matcher.processQueued());
+
+        var drained = counter.drain();
+        assertEquals(1, drained.get(1).count());
+        assertEquals(1, drained.get(2).count());
+        assertEquals(1, drained.get(3).count());
+        assertEquals("Error converting HTTP request.\njava.net.SocketTimeoutException: request timed out",
+                drained.get(3).samples().get(0).message());
+        assertEquals(0, drained.get(4).count());
+    }
+
+    @Test
     void startStopRestartAndALineThatNeverFinishesMeansNotAlive() throws Exception {
         AtomicLong clock = new AtomicLong(1_000L);
         CountDownLatch entered = new CountDownLatch(1);

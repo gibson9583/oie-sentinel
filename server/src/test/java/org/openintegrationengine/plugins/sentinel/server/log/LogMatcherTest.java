@@ -22,6 +22,14 @@ import org.junit.jupiter.api.Test;
 class LogMatcherTest {
 
     @Test
+    void exceptionSearchUsesTheRemainingBudget() {
+        LogMatcher matcher = LogQueueTest.matcher("{\"pattern\":\"^failure$\"}");
+        LogQueue.Line line = new LogQueue.Line(1L, Level.ERROR, "x", "message", "failure");
+        assertEquals(LogMatcher.Result.TIMED_OUT, matcher.findInLine(line, () -> 101, 100));
+        assertEquals(LogMatcher.Result.MATCH, matcher.findInLine(line, () -> 99, 100));
+    }
+
+    @Test
     void patternChecksStopAtTheLineTimeLimitAndOtherMonitorsStillCount() {
         AtomicLong now = new AtomicLong(0);
         DeadlineCharSequence text = new DeadlineCharSequence("a".repeat(1_000), now::get, 100);
@@ -42,7 +50,7 @@ class LogMatcherTest {
         assertEquals(LogMatcher.Result.TIMED_OUT,
                 deep.find("ab".repeat(500_000), System::nanoTime, System.nanoTime() + TimeUnit.SECONDS.toNanos(30)));
 
-        // Two backtracking patterns share one line's limit; the plain monitor still counts the line.
+        // Two backtracking patterns each hit their limit; the plain monitor still counts the line.
         LogMatchCounter counter = new LogMatchCounter();
         counter.refresh(List.of(LogMatchCounterTest.monitor(1, "{\"pattern\": \"((x+)+)+y\"}"),
                 LogMatchCounterTest.monitor(2, "{\"pattern\": \"((x+)+)+z\"}"), LogMatchCounterTest.monitor(3, "{}")));

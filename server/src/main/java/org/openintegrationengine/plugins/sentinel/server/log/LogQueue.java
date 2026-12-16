@@ -45,7 +45,7 @@ public final class LogQueue {
     /** One copied log event. {@code thrown} is the exception's {@code toString()}, or {@code null}. */
     record Line(long timeMillis, Level level, String logger, String message, String thrown) {
 
-        /** What a pattern is matched against: the message, plus a newline and the exception summary. */
+        /** Display text for a retained match: the message, plus a newline and the exception summary. */
         String text() {
             return thrown == null ? message : message + "\n" + thrown;
         }

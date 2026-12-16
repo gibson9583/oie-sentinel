@@ -25,8 +25,7 @@ import org.apache.logging.log4j.Level;
 public final class LogMatcher {
 
     /**
-     * How long one line's pattern checks may run, shared by every monitor's
-     * pattern for that line. A plain pattern scans a few kilobytes in well
+     * One monitor's budget for both fields of a line. A plain pattern scans a few kilobytes in well
      * under a millisecond; a backtracking one is stopped here instead of
      * running for seconds.
      */
@@ -73,6 +72,16 @@ public final class LogMatcher {
      *
      * @param deadline the {@code nanoClock} reading after which the check is abandoned
      */
+    Result findInLine(LogQueue.Line line, LongSupplier nanoClock, long deadline) {
+        Result message = find(line.message(), nanoClock, deadline);
+        if (message != Result.NO_MATCH || line.thrown() == null) {
+            return message;
+        }
+        // Keep anchors local to each field and charge both searches to the same budget.
+        return DeadlineCharSequence.expired(nanoClock, deadline)
+                ? Result.TIMED_OUT : find(line.thrown(), nanoClock, deadline);
+    }
+
     public Result find(String text, LongSupplier nanoClock, long deadline) {
         try {
             return pattern.matcher(new DeadlineCharSequence(text, nanoClock, deadline)).find()

@@ -95,7 +95,8 @@ matching `deployed`.
 A line matches when its level (TRACE, DEBUG, INFO, WARN, ERROR or FATAL) is at or above the
 monitor's minimum level, its logger name starts with the logger prefix (if one is set), and the
 pattern (a Java regular expression, if one is set) is found in the message or in the exception's
-one-line summary (its class and message). A pattern sees the first 4,096 characters of each. A
+one-line summary (its class and message). The pattern searches the first 4,096 characters of
+each separately, so anchors apply to each field. A line matching both counts once. A
 mirth.log line shows its logger name just before the message, as in `[thread] js-connector: DB
 access failed`. Channel scripts log under logger names such as `transformer`, `filter`, `deploy`,
 `db-connector` and `js-connector`, so a transformer that catches a failed query and calls

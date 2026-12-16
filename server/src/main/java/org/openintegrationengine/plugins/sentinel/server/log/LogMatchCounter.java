@@ -123,20 +123,16 @@ public final class LogMatchCounter {
 
     /** Counts one line against every monitor it matches. */
     void record(LogQueue.Line line) {
-        String text = null;
         for (Entry entry : entries) {
             try {
                 if (line.timeMillis() < entry.countsFromMillis || !entry.matcher.accepts(line.level(), line.logger())) {
                     continue;
                 }
                 if (entry.matcher.hasPattern()) {
-                    if (text == null) {
-                        text = line.text();
-                    }
                     // Each monitor's pattern gets its own time limit on the line, so one slow pattern
                     // never takes another monitor's time and marks its row incomplete.
                     long deadline = System.nanoTime() + LogMatcher.TIME_LIMIT_NANOS;
-                    LogMatcher.Result result = entry.matcher.find(text, System::nanoTime, deadline);
+                    LogMatcher.Result result = entry.matcher.findInLine(line, System::nanoTime, deadline);
                     if (result == LogMatcher.Result.TIMED_OUT) {
                         entry.tally.timedOut();
                     }
