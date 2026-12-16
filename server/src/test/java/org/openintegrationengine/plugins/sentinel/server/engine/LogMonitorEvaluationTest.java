@@ -182,6 +182,25 @@ class LogMonitorEvaluationTest {
     }
 
     @Test
+    void theSameProblemAndItsRepeatReportTheLatestBreachingWindow() throws Exception {
+        Monitor monitor = database.logMonitor("Log errors", "{\"threshold\":2}");
+        samples(monitor, sample("node-a", NOW.minusSeconds(5), 2, null));
+        TriggerEvaluatorJob.evaluateMonitor(monitor, NOW);
+        long id = logState(monitor).getOpenAlertEventId();
+        assertTrue(opened.get(0).getMessage().startsWith("2 matching log lines "));
+
+        samples(monitor, sample("node-a", NOW.plusSeconds(15), 18, null));
+        TriggerEvaluatorJob.evaluateMonitor(monitor, NOW.plusSeconds(20));
+        AlertEvent event = AlertEventRepository.getAlertEvent(id);
+        assertEquals(id, logState(monitor).getOpenAlertEventId());
+        assertEquals(1, repeated.size());
+        assertTrue(event.getMessage().startsWith("20 matching log lines "));
+        assertEquals(20, details(event).path("count").asInt());
+        assertEquals(event.getMessage(), repeated.get(0).getMessage());
+        assertEquals(20, Json.mapper().readTree(repeated.get(0).getValueJson()).path("count").asInt());
+    }
+
+    @Test
     void aLiveCollectorWithoutRecentRowsNeitherOpensAQuietProblemNorClearsAnErrorProblem() throws Exception {
         Monitor quiet = database.logMonitor("Missing heartbeat",
                 "{\"condition\":\"AT_MOST\",\"threshold\":0,\"windowSeconds\":60}");
@@ -423,7 +442,8 @@ class LogMonitorEvaluationTest {
         try (MockedStatic<AlertEventRepository> alerts = mockStatic(AlertEventRepository.class, CALLS_REAL_METHODS)) {
             evaluate(monitor, NOW.plusSeconds(240), breach(NOW.plusSeconds(240)));
             assertEquals(TriggerStatus.PROBLEM, logState(monitor).getState(), "the second breach adopts it again");
-            alerts.verify(() -> AlertEventRepository.updateAlertEventDetails(anyLong(), anyString()), times(1));
+            alerts.verify(() -> AlertEventRepository.updateAlertEventDetails(anyLong(), anyString(), anyString()),
+                    times(1));
         }
         assertEquals(1, events(monitor, AlertKind.PROBLEM).size());
         assertEquals(id, (long) logState(monitor).getOpenAlertEventId());

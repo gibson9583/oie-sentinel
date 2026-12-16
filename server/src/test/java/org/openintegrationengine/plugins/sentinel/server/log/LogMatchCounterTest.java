@@ -231,6 +231,24 @@ class LogMatchCounterTest {
     }
 
     @Test
+    void lateArrivalsCannotDisplaceNewerSamplesEvenAcrossAFailedFlush() {
+        counter.refresh(List.of(monitor(1, "{\"includeMatches\":true}")));
+        for (int i = 10; i >= 0; i--) {
+            counter.record(line(i, Level.ERROR, "line " + i));
+        }
+        var failed = counter.drain();
+        assertEquals("line 1", failed.get(1).samples().get(0).message());
+        counter.record(line(0, Level.ERROR, "late"));
+        counter.record(line(10, Level.ERROR, "tie"));
+        counter.recredit(failed);
+
+        var next = counter.drain().get(1);
+        assertEquals(13, next.count());
+        assertEquals(List.of("line 2", "line 3", "line 4", "line 5", "line 6", "line 7",
+                "line 8", "line 9", "line 10", "tie"), messages(next.samples()));
+    }
+
+    @Test
     void samplesAreTheNewestCutSafelyAndARecreditKeepsTheNewest() {
         counter.refresh(List.of(monitor(1, "{\"includeMatches\": true}")));
         for (int i = 0; i < 25; i++) {

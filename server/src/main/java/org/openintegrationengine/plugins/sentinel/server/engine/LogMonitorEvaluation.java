@@ -288,7 +288,7 @@ final class LogMonitorEvaluation {
     /** While the condition holds, the open Log problem takes the latest evaluation. */
     static void addTo(Monitor monitor, TriggerState state, EvaluationOutcome outcome) {
         if (openLogProblem(monitor, state) != null && outcome.getValueJson() != null) {
-            AlertEventRepository.updateAlertEventDetails(state.getOpenAlertEventId(),
+            AlertEventRepository.updateAlertEventDetails(state.getOpenAlertEventId(), outcome.getMessage(),
                     LogLateCounts.alertDetails(outcome.getValueJson()));
         }
     }

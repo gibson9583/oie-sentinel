@@ -6,8 +6,8 @@
 package org.openintegrationengine.plugins.sentinel.server.log;
 
 import java.time.Instant;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -315,7 +315,7 @@ public final class LogMatchCounter {
         private boolean missed;
         private long overflow;
         /** Oldest first. */
-        private final ArrayDeque<MatchedLine> samples = new ArrayDeque<>(MAX_SAMPLES);
+        private final List<MatchedLine> samples = new ArrayList<>(MAX_SAMPLES + 1);
         /** Oldest first; the first {@link #MAX_OCCURRENCES} since the last drain. */
         private final List<MatchedLine> occurrences = new ArrayList<>();
         /**
@@ -333,10 +333,16 @@ public final class LogMatchCounter {
                 capSeconds();
             }
             if (sample != null && keep > 0) {
-                while (samples.size() >= keep) {
-                    samples.removeFirst();
+                // Concurrent producers can enqueue an older event last. Insert after
+                // equal timestamps so the most recent arrivals win ties.
+                int position = samples.size();
+                while (position > 0 && samples.get(position - 1).timeMillis() > sample.timeMillis()) {
+                    position--;
                 }
-                samples.addLast(sample);
+                samples.add(position, sample);
+                if (samples.size() > keep) {
+                    samples.remove(0);
+                }
             }
             if (occurrence != null) {
                 keepOccurrence(occurrence);
@@ -395,6 +401,7 @@ public final class LogMatchCounter {
             }
             List<MatchedLine> merged = new ArrayList<>(back.samples());
             merged.addAll(samples);
+            merged.sort(Comparator.comparingLong(MatchedLine::timeMillis));
             samples.clear();
             samples.addAll(merged.subList(Math.max(0, merged.size() - keep), merged.size()));
             List<MatchedLine> later = new ArrayList<>(occurrences);

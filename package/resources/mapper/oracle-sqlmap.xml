@@ -347,7 +347,7 @@
 
     <!-- An open Log problem takes the latest breaching evaluation, so further matches add to it. -->
     <update id="updateAlertEventDetails" parameterType="map">
-        UPDATE sentinel_alert_event SET details_json = #{details_json} WHERE id = #{id} AND status = 'PROBLEM'
+        UPDATE sentinel_alert_event SET message = #{message}, details_json = #{details_json} WHERE id = #{id} AND status = 'PROBLEM'
     </update>
 
     <select id="listPendingProblemAlertEvents" resultMap="alertEventResult">
