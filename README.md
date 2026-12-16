@@ -60,6 +60,8 @@ immediately.
 
 ### Log monitors watch the engine log
 
+[Set up a Log monitor](https://github.com/gibson9583/oie-sentinel/wiki/Log-monitors) with a worked heartbeat example, action routing and screenshots.
+
 The monitor editor asks for the kind first: **Channel** for the seven channel types above, or
 **Log** for the Log lines type. A Log monitor's condition is **Each occurrence** (each matching
 line), **At least** N matching lines within a window (too many), or **At most** N within a window
