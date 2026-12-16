@@ -35,6 +35,8 @@ import com.mirth.connect.server.api.MirthServlet;
 import com.mirth.connect.server.controllers.ControllerFactory;
 
 import org.openintegrationengine.plugins.sentinel.server.SentinelServicePlugin;
+import org.openintegrationengine.plugins.sentinel.server.alert.ServerAlertReach;
+import org.openintegrationengine.plugins.sentinel.server.engine.ProblemSubject;
 import org.openintegrationengine.plugins.sentinel.server.engine.ScopeResolver;
 import org.openintegrationengine.plugins.sentinel.server.service.ActionService;
 import org.openintegrationengine.plugins.sentinel.server.service.ActivityQueryService;
@@ -44,6 +46,7 @@ import org.openintegrationengine.plugins.sentinel.server.service.MaintenanceWind
 import org.openintegrationengine.plugins.sentinel.server.service.MetricsService;
 import org.openintegrationengine.plugins.sentinel.server.service.MonitorHistoryService;
 import org.openintegrationengine.plugins.sentinel.server.service.MonitorService;
+import org.openintegrationengine.plugins.sentinel.server.service.NotificationService;
 import org.openintegrationengine.plugins.sentinel.server.service.ProblemService;
 import org.openintegrationengine.plugins.sentinel.server.service.SettingsService;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
@@ -53,6 +56,7 @@ import org.openintegrationengine.plugins.sentinel.shared.model.AlertEvent;
 import org.openintegrationengine.plugins.sentinel.shared.model.ChannelInfo;
 import org.openintegrationengine.plugins.sentinel.shared.model.MaintenanceWindow;
 import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
+import org.openintegrationengine.plugins.sentinel.shared.model.MonitorKind;
 import org.openintegrationengine.plugins.sentinel.shared.model.PagedResult;
 import org.openintegrationengine.plugins.sentinel.shared.model.SentinelSettings;
 import org.openintegrationengine.plugins.sentinel.shared.model.UserInfo;
@@ -167,12 +171,15 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
     /**
      * {@inheritDoc}
      * <p>Parses the body as a Monitor and delegates to
-     * {@code MonitorService.create(Monitor, int)}.</p>
+     * {@code MonitorService.create(Monitor, int, boolean)}, which answers a Log
+     * suppressing monitor as a missing one for a caller with channel restrictions.</p>
      */
     @Override
     public String createMonitor(String monitorJson) {
         try {
-            return Json.write(MonitorService.create(readBody(monitorJson, Monitor.class), getCurrentUserId()));
+            Monitor monitor = readBody(monitorJson, Monitor.class);
+            requireUnrestrictedForLog(monitor);
+            return Json.write(MonitorService.create(monitor, getCurrentUserId(), doesUserHaveChannelRestrictions()));
         } catch (Exception e) {
             throw translate("createMonitor", e);
         }
@@ -181,12 +188,15 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
     /**
      * {@inheritDoc}
      * <p>Parses the body as a Monitor and delegates to
-     * {@code MonitorService.update(int, Monitor, int)}.</p>
+     * {@code MonitorService.update(int, Monitor, int, boolean)}, as for a create.</p>
      */
     @Override
     public String updateMonitor(int id, String monitorJson) {
         try {
-            return Json.write(MonitorService.update(id, readBody(monitorJson, Monitor.class), getCurrentUserId()));
+            Monitor monitor = readBody(monitorJson, Monitor.class);
+            requireUnrestrictedForLog(monitor, writableMonitor(id));
+            return Json.write(MonitorService.update(id, monitor, getCurrentUserId(),
+                    doesUserHaveChannelRestrictions()));
         } catch (Exception e) {
             throw translate("updateMonitor", e);
         }
@@ -199,6 +209,7 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
     @Override
     public String removeMonitor(int id) {
         try {
+            writableMonitor(id);
             MonitorService.delete(id, getCurrentUserId());
             return EMPTY_JSON;
         } catch (Exception e) {
@@ -213,6 +224,7 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
     @Override
     public String setMonitorEnabled(int id, boolean enabled) {
         try {
+            writableMonitor(id);
             return Json.write(MonitorService.setEnabled(id, enabled, getCurrentUserId()));
         } catch (Exception e) {
             throw translate("setMonitorEnabled", e);
@@ -291,13 +303,19 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
     /**
      * {@inheritDoc}
      * <p>Parses the body as an Action and delegates to
-     * {@code ActionService.create(Action, int)}, which encrypts secrets
-     * before persisting and redacts the returned copy.</p>
+     * {@code ActionService.createChecked(Action, int, boolean, SaveCheck)}, which
+     * runs the Log check under the save's row locks, answers a Log monitor's
+     * id as a missing one for a caller with channel restrictions, encrypts
+     * secrets before persisting and redacts the returned copy.</p>
      */
     @Override
     public String createAction(String actionJson) {
         try {
-            return Json.write(ActionService.create(readBody(actionJson, Action.class), getCurrentUserId()));
+            Action action = readBody(actionJson, Action.class);
+            action.setId(null); // a new action has no id yet, whatever the body says
+            boolean restricted = doesUserHaveChannelRestrictions(); // before the save's transaction; see below
+            return Json.write(ActionService.createChecked(action, getCurrentUserId(), restricted,
+                    (existing, incoming) -> requireUnrestrictedForLogActions(restricted, incoming)));
         } catch (Exception e) {
             throw translate("createAction", e);
         }
@@ -306,14 +324,18 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
     /**
      * {@inheritDoc}
      * <p>Parses the body as an Action and delegates to
-     * {@code ActionService.update(int, Action, int)}; a redaction-marker
+     * {@code ActionService.updateChecked(int, Action, int, boolean, SaveCheck)}; a redaction-marker
      * secret in the body means "keep the stored secret", so round-tripping a
      * GET response saves cleanly.</p>
      */
     @Override
     public String updateAction(int id, String actionJson) {
         try {
-            return Json.write(ActionService.update(id, readBody(actionJson, Action.class), getCurrentUserId()));
+            Action action = readBody(actionJson, Action.class);
+            boolean restricted = doesUserHaveChannelRestrictions(); // before the save's transaction; see below
+            // The check reads the stored action and the monitors under the save's row locks.
+            return Json.write(ActionService.updateChecked(id, action, getCurrentUserId(), restricted,
+                    (existing, incoming) -> requireUnrestrictedForLogActions(restricted, existing, incoming)));
         } catch (Exception e) {
             throw translate("updateAction", e);
         }
@@ -321,12 +343,15 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
 
     /**
      * {@inheritDoc}
-     * <p>Delegates to {@code ActionService.delete(int, int)}.</p>
+     * <p>Delegates to {@code ActionService.deleteChecked(int, int, DeleteCheck)},
+     * which runs the Log check under the delete's row locks.</p>
      */
     @Override
     public String removeAction(int id) {
         try {
-            ActionService.delete(id, getCurrentUserId());
+            boolean restricted = doesUserHaveChannelRestrictions(); // before the delete's transaction; see below
+            ActionService.deleteChecked(id, getCurrentUserId(),
+                    stored -> requireUnrestrictedForLogActions(restricted, stored));
             return EMPTY_JSON;
         } catch (Exception e) {
             throw translate("removeAction", e);
@@ -571,6 +596,19 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
         }
     }
 
+    // ========== Notifications ==========
+
+    /** {@inheritDoc} */
+    @Override
+    public String getNotifications(Integer monitorId, Long from, Long to, int page, int pageSize) {
+        try {
+            return Json.write(NotificationService.list(monitorId, from, to, page, pageSize,
+                    authorizedChannelIds(null)));
+        } catch (Exception e) {
+            throw translate("getNotifications", e);
+        }
+    }
+
     // ========== Dashboard & activity ==========
 
     /**
@@ -786,12 +824,14 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
      * {@inheritDoc}
      * <p>Exports global configuration under {@code PERMISSION_MANAGE}.
      * This is a configuration-management capability, broader than the
-     * channel-scoped monitor reads available with {@code PERMISSION_VIEW}.</p>
+     * channel-scoped monitor reads available with {@code PERMISSION_VIEW}.
+     * Log monitors read the whole engine's log, so a caller with channel
+     * restrictions gets the export without them.</p>
      */
     @Override
     public String exportConfiguration() {
         try {
-            return Json.write(ExportImportService.export());
+            return Json.write(ExportImportService.export(!doesUserHaveChannelRestrictions()));
         } catch (Exception e) {
             throw translate("exportConfiguration", e);
         }
@@ -803,7 +843,9 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
      * body is required" and "the body is not JSON" are wire concerns this
      * layer owns, exactly as for the bulk endpoints — and delegates the
      * document's own validity, the name matching, and every write to
-     * {@link ExportImportService#importDocument(JsonNode, int)}.</p>
+     * {@link ExportImportService#importDocument(JsonNode, int, boolean)}.
+     * For a caller with channel restrictions, the import skips each entry
+     * that touches Log, one by one, with one reason; see that class.</p>
      */
     @Override
     public String importConfiguration(String bodyJson) {
@@ -815,13 +857,87 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
                 requireScheduleImportPermission();
             }
             return Json.write(ExportImportService.importDocument(
-                    document, getCurrentUserId()));
+                    document, getCurrentUserId(), doesUserHaveChannelRestrictions()));
         } catch (Exception e) {
             throw translate("importConfiguration", e);
         }
     }
 
     // ========== Boundary helpers ==========
+
+    /**
+     * Log monitors read the whole engine's log, so only a caller without
+     * channel restrictions may create, change, enable, disable or delete one,
+     * import one, or turn a monitor into one.
+     */
+    private void requireUnrestrictedForLog(Monitor... monitors) {
+        for (Monitor monitor : monitors) {
+            if (monitor != null && monitor.getMonitorType() != null
+                    && monitor.getMonitorType().kind() != MonitorKind.CHANNEL) {
+                requireUnrestrictedForLogMonitors();
+            }
+        }
+    }
+
+    private void requireUnrestrictedForLogMonitors() {
+        if (doesUserHaveChannelRestrictions()) {
+            throw apiError(Status.FORBIDDEN,
+                    "Only users without channel restrictions can create or change Log monitors");
+        }
+    }
+
+    /**
+     * The stored monitor a write names. For a caller with channel restrictions
+     * a Log monitor is answered exactly as a missing one, 404 with the same
+     * text, so its id says nothing about whether it exists.
+     */
+    private Monitor writableMonitor(int id) {
+        Monitor stored = MonitorService.get(id);
+        if (doesUserHaveChannelRestrictions() && isLog(stored)) {
+            throw MonitorService.notFound(id);
+        }
+        return stored;
+    }
+
+    private static boolean isLog(Monitor monitor) {
+        return monitor != null && monitor.getMonitorType() != null
+                && monitor.getMonitorType().kind() != MonitorKind.CHANNEL;
+    }
+
+    /** The one refusal for every action a user with channel restrictions may not write; see below. */
+    static final String LOG_ACTION_FORBIDDEN = "Only users without channel restrictions can create, change, delete "
+            + "or import an action whose conditions name Log lines, a Log monitor, or a monitor this server "
+            + "doesn't have";
+
+    /**
+     * Log alerts reach only actions that name Log, and such an action delivers
+     * server-wide data, Log problems, notifications and their matched lines,
+     * to recipients its author chooses. So, like a Log monitor, only a caller
+     * without channel restrictions may create, change, delete or import one.
+     * See {@link ServerAlertReach} for "names Log".
+     *
+     * <p>{@code restricted} is the caller's {@link #doesUserHaveChannelRestrictions()},
+     * asked before a save's transaction starts: with rbac installed, the answer
+     * can read rbac's tables through the engine's session manager, and inside
+     * the transaction that read would join it.</p>
+     */
+    private static void requireUnrestrictedForLogActions(boolean restricted, Action... actions) {
+        if (restricted) {
+            requireUnrestrictedForLogActions(ServerAlertReach.current(), actions);
+        }
+    }
+
+    /**
+     * As above for a caller with channel restrictions, against one read of the
+     * monitors; a {@code null} (unreadable) action is refused.
+     */
+    private static void requireUnrestrictedForLogActions(ServerAlertReach reach, Action... actions) {
+        for (Action action : actions) {
+            if (action == null || reach.namesLog(action)) {
+                throw apiError(Status.FORBIDDEN, LOG_ACTION_FORBIDDEN);
+            }
+        }
+    }
 
     private boolean isUserDirectoryReader() {
         Operation sentinelOperation = operation;
@@ -1042,6 +1158,8 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
      * confirm to an enumerating caller that the id exists. No-op (and no
      * extra fetch) for unrestricted callers. Runs BEFORE the service call so
      * a mutation can never take effect on a channel the caller may not see.
+     * A server problem is never visible to a restricted caller, and its
+     * missing channel id never reaches the engine's redaction check.
      *
      * @param id the alert-event id about to be read or mutated
      */
@@ -1050,15 +1168,15 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
             return;
         }
         AlertEvent event = ProblemService.get(id); // NoSuchElementException -> 404 via translate
-        if (isChannelRedacted(event.getChannelId())) {
+        if (!ProblemSubject.of(event).visibleTo(true, channelId -> !isChannelRedacted(channelId))) {
             throw new MirthApiException(Status.NOT_FOUND);
         }
     }
 
     /**
      * Bulk-acknowledge companion to {@link #assertProblemVisible}: silently
-     * drops ids whose problem is on a redacted channel (mirroring the
-     * service's skip-don't-fail semantics for the batch), along with ids
+     * drops ids whose problem is on a redacted channel or is a server problem
+     * (mirroring the service's skip-don't-fail semantics for the batch), along with ids
      * that don't resolve at all — the service would skip those anyway. The
      * returned count then honestly reports how many the caller was actually
      * allowed to acknowledge.
@@ -1073,7 +1191,8 @@ public class SentinelServlet extends MirthServlet implements SentinelServletInte
                 continue;
             }
             try {
-                if (!isChannelRedacted(ProblemService.get(id).getChannelId())) {
+                if (ProblemSubject.of(ProblemService.get(id))
+                        .visibleTo(true, channelId -> !isChannelRedacted(channelId))) {
                     visible.add(id);
                 }
             } catch (NoSuchElementException e) {

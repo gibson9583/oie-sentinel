@@ -23,7 +23,10 @@ import {
     StatTile, SeverityChip, Sparkline, useApi, useUsernames, toast,
     ChannelActivityPanel, ChannelPicker, TimeRangePicker, rangeWindow, useMonitoredChannels,
     fmtAgo, fmtTime, fmtNum, SEVERITY_ORDER, SEVERITY_META, MONITOR_TYPE_META,
+    isLogAlert, LOG_LABEL, dispatchOutcome,
 } from '../ui.jsx';
+import { MatchesPanel, matchDetailsOf } from './matches-panel.jsx';
+import { LogCaptureStatus } from './log-capture-status.jsx';
 
 const React = platform.React;
 
@@ -128,10 +131,21 @@ function LastValue({ detailsJson }) {
 function ProblemInline({ problem, channelNameOf, onBack }) {
     const userNameOf = useUsernames();
     const detail = useApi(() => getProblem(problem.id), [problem.id]);
-    const d = detail.data;
+    // Re-read on the page's own cadence, so a detail the server stopped disclosing drops its matched lines.
+    React.useEffect(() => {
+        const id = setInterval(() => { if (shouldPoll()) detail.refreshIfIdle(); }, REFRESH_MS);
+        return () => clearInterval(id);
+    }, [detail.refreshIfIdle]);
+    const d = detail.data?.event?.id === problem.id ? detail.data : null;
     const ev = (d && d.event) || problem;
     const dispatches = (d && d.dispatches) || [];
     const typeMeta = d && MONITOR_TYPE_META[d.monitorType];
+    /* Matched lines only from a successful read of the current detail, never
+       from the summary the Dashboard cached: the monitor may have stopped
+       keeping them since. Until then a Log alert shows no details at all. */
+    const current = d && d.event && !detail.error ? d.event : null;
+    const logDetails = current ? matchDetailsOf(current, d.monitorType) : null;
+    const awaitingLogDetail = !current && isLogAlert(ev);
     return (
         <div className="panel">
             <div className="panel-header">
@@ -154,14 +168,19 @@ function ProblemInline({ problem, channelNameOf, onBack }) {
                 {detail.error ? (
                     <div style={{ color: 'var(--err)', marginBottom: 8 }}>
                         Could not load detail: {detail.error}{' '}
-                        <button type="button" className="btn btn-sm" onClick={detail.reload}>Retry</button>
+                        <button type="button" className="btn btn-sm" aria-label="Retry loading the problem detail"
+                            onClick={detail.refresh}>
+                            {detail.refreshing ? 'Retrying…' : 'Retry'}
+                        </button>
                     </div>
                 ) : null}
                 <MetaRow label="Monitor">
                     {d ? d.monitorName : `#${ev.monitorId}`}
                     {typeMeta ? <span className="sn-hint"> ({typeMeta.label})</span> : null}
                 </MetaRow>
-                <MetaRow label="Channel">{(d && d.channelName) || channelNameOf(ev.channelId)}</MetaRow>
+                <MetaRow label="Channel">
+                    {(d && d.channelName) || (isLogAlert(ev) ? LOG_LABEL : channelNameOf(ev.channelId))}
+                </MetaRow>
                 {d && d.connectorName ? <MetaRow label="Connector">{d.connectorName}</MetaRow> : null}
                 <MetaRow label="Opened">{fmtTime(ev.openedTime)} ({fmtAgo(ev.openedTime)})</MetaRow>
                 {ev.resolvedTime ? <MetaRow label="Resolved">{fmtTime(ev.resolvedTime)}</MetaRow> : null}
@@ -171,7 +190,15 @@ function ProblemInline({ problem, channelNameOf, onBack }) {
                         {ev.ackComment ? ` — ${ev.ackComment}` : ''}
                     </MetaRow>
                 ) : null}
-                <LastValue detailsJson={ev.detailsJson} />
+                {logDetails ? (
+                    <div style={{ marginTop: 8 }}><MatchesPanel details={logDetails} /></div>
+                ) : awaitingLogDetail ? (
+                    detail.error ? (
+                        <div className="sn-hint" style={{ marginTop: 8 }}>
+                            Matched lines are not shown because the problem could not be refreshed.
+                        </div>
+                    ) : null
+                ) : <LastValue detailsJson={ev.detailsJson} />}
                 <div style={{ marginTop: 12 }}>
                     <div style={LABEL_STYLE}>Dispatched actions</div>
                     {detail.loading ? null : dispatches.length === 0 ? (
@@ -182,19 +209,22 @@ function ProblemInline({ problem, channelNameOf, onBack }) {
                                 <tr><th>Time</th><th>Action</th><th>Result</th><th>Error</th></tr>
                             </thead>
                             <tbody>
-                                {dispatches.map((log) => (
-                                    <tr key={log.id}>
-                                        <td title={fmtTime(log.dispatchTime)}>{fmtAgo(log.dispatchTime)}</td>
-                                        <td>#{log.actionId}</td>
-                                        <td>
-                                            <span className="status-cell">
-                                                <span className={`pip ${log.success ? 'ok' : 'err'}`} />
-                                                {log.success ? 'Sent' : 'Failed'}
-                                            </span>
-                                        </td>
-                                        <td>{log.errorMessage || ''}</td>
-                                    </tr>
-                                ))}
+                                {dispatches.map((log) => {
+                                    const out = dispatchOutcome(log);
+                                    return (
+                                        <tr key={log.id}>
+                                            <td title={fmtTime(log.dispatchTime)}>{fmtAgo(log.dispatchTime)}</td>
+                                            <td>#{log.actionId}</td>
+                                            <td>
+                                                <span className="status-cell">
+                                                    <span className={`pip${out.sent ? ' ok' : out.failed ? ' err' : ''}`} />
+                                                    {out.result}
+                                                </span>
+                                            </td>
+                                            <td>{out.detail}</td>
+                                        </tr>
+                                    );
+                                })}
                             </tbody>
                         </table>
                     )}
@@ -216,6 +246,9 @@ export function DashboardPage() {
     const [busy, setBusy] = React.useState(false);
     const [lastUpdated, setLastUpdated] = React.useState(null);
     const [selected, setSelected] = React.useState(null); // AlertEvent -> inline detail
+    // Set by any failed refresh, cleared by a good one. The rows read before the
+    // failure may be ones the user can no longer see, so they are not shown.
+    const [refreshError, setRefreshError] = React.useState(null);
 
     // One toast per failure streak, not one per 30s tick — and 'info', never
     // 'warn': the host routes warn/error toasts to a blocking modal, which a
@@ -280,6 +313,7 @@ export function DashboardPage() {
             const s = await getDashboardSummary();
             setSummary(s || null);
             setError(null);
+            setRefreshError(null);
             setLastUpdated(Date.now());
             failStreakRef.current = false;
             const tops = (s && s.topChannels) || [];
@@ -302,6 +336,7 @@ export function DashboardPage() {
                 setActError(null);
             }
         } catch (e) {
+            setRefreshError(errText(e));
             if (mode === 'background') {
                 if (!failStreakRef.current) toast(`Sentinel dashboard refresh failed: ${errText(e)}`, 'info');
                 failStreakRef.current = true;
@@ -333,7 +368,8 @@ export function DashboardPage() {
                 <div className="panel-body">
                     <span style={{ color: 'var(--err)' }}>Could not load the dashboard.</span>{' '}
                     <span className="text-text-dim">{error}</span>{' '}
-                    <button type="button" className="btn btn-sm" onClick={() => load('initial')}>Retry</button>
+                    <button type="button" className="btn btn-sm" aria-label="Retry loading the dashboard"
+                        onClick={() => load('initial')}>Retry</button>
                 </div>
             </div>
         );
@@ -374,14 +410,21 @@ export function DashboardPage() {
             </div>
 
             {selected ? (
-                <ProblemInline problem={selected} channelNameOf={channelNameOf}
+                <ProblemInline key={selected.id} problem={selected} channelNameOf={channelNameOf}
                     onBack={() => setSelected(null)} />
             ) : (
                 <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-start' }}>
                     <div className="panel" style={{ flex: '2 1 460px', minWidth: 0 }}>
                         <div className="panel-header">Recent problems</div>
                         <div className="panel-body flush">
-                            {recent.length === 0 ? (
+                            {refreshError ? (
+                                <div style={{ padding: '8px 13px' }}>
+                                    <span style={{ color: 'var(--err)' }}>Could not refresh recent problems.</span>{' '}
+                                    <span className="text-text-dim">{refreshError}</span>{' '}
+                                    <button type="button" className="btn btn-sm" aria-label="Retry loading the dashboard"
+                                        onClick={() => load('initial')}>Retry</button>
+                                </div>
+                            ) : recent.length === 0 ? (
                                 <div className="sn-empty">No problems recorded yet.</div>
                             ) : (
                                 <table className="dt">
@@ -399,7 +442,7 @@ export function DashboardPage() {
                                                 title="Show details"
                                                 onClick={() => setSelected(p)}>
                                                 <td><SeverityChip severity={p.severity} /></td>
-                                                <td>{channelNameOf(p.channelId)}</td>
+                                                <td>{isLogAlert(p) ? LOG_LABEL : channelNameOf(p.channelId)}</td>
                                                 <td>{p.message}</td>
                                                 <td title={fmtTime(p.openedTime)}>{fmtAgo(p.openedTime)}</td>
                                                 <td>
@@ -486,6 +529,7 @@ export function DashboardPage() {
             </div>
 
             <HealthFootnote summary={summary} />
+            {summary.logPipeline ? <LogCaptureStatus status={summary.logPipeline} /> : null}
         </div>
     );
 }

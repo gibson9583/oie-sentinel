@@ -169,6 +169,10 @@ function NullableNumberInput({ value, onChange, min, placeholder }) {
     );
 }
 
+/** Where Log alerts go: only to actions that name Log, never to one with a channel condition. */
+export const LOG_ROUTING_HINT = 'Log alerts reach only actions with a Monitor type = Log lines or a Log monitor '
+    + 'condition, and never one with a channel condition.';
+
 /** Uppercase dim section divider inside the editor (no new global CSS). */
 function SectionLabel({ children }) {
     return (
@@ -184,10 +188,16 @@ function SectionLabel({ children }) {
 
 /* ---- template token chips ------------------------------------------------ */
 
-/* ${var} tokens the EMAIL subject template substitutes — exactly the set
-   EmailAlertSender.render() replaces. Anything else is left verbatim in the
-   sent subject, so the chips offer only these. */
-const EMAIL_SUBJECT_TOKENS = ['monitorName', 'channelName', 'severity', 'status', 'message'];
+/* ${var} tokens the EMAIL subject template substitutes, as
+   EmailAlertSender.render() replaces them; it also replaces ${runbookUrl},
+   which has no chip. Anything else is left verbatim in the sent subject, so
+   the chips offer only tokens it replaces. ${matches} holds a Log
+   alert's matched lines when its monitor includes them, and is empty for
+   every other alert. */
+const EMAIL_SUBJECT_TOKENS = ['monitorName', 'channelName', 'severity', 'status', 'message', 'matches'];
+
+const MATCHES_NOTE = '${matches} holds the matched log lines of Log monitors that include them, '
+    + 'and is empty otherwise.';
 
 /* The same set plus the two WebhookAlertSender.render() adds: ${valueJson}
    (the evaluator's measurement evidence, substituted as raw JSON so it embeds
@@ -311,7 +321,7 @@ function EmailConfigFields({ config, setConfig }) {
                     onChange={(e) => setConfig({ subjectTemplate: e.target.value })}
                     {...TOKEN_TARGET_PROPS} />
                 <TokenChips tokens={EMAIL_SUBJECT_TOKENS} inputRef={subjectRef}
-                    note="Empty = default subject." />
+                    note={`Empty = default subject. ${MATCHES_NOTE}`} />
             </div>
             <label className="check">
                 <input type="checkbox" checked={!!config.includeDetails}
@@ -479,7 +489,7 @@ function WebhookConfigFields({ config, setConfig }) {
                 <TokenChips tokens={bodyMasked ? [] : WEBHOOK_BODY_TOKENS} inputRef={bodyRef}
                     note={`Stored encrypted. Leave ${REDACTED} unchanged to keep the template; `
                         + 'replace it in full to edit it or insert tokens. Empty = the full alert payload as JSON. Values are JSON-escaped; '
-                        + '${valueJson} is inserted raw.'} />
+                        + '${valueJson} is inserted raw. ' + MATCHES_NOTE} />
             </div>
 
             <div className="field span-2">
@@ -604,10 +614,10 @@ function ActionEditor({ action, actions, manage, onClose, onSaved }) {
     // Escalation targets: every OTHER action. Self is excluded because the
     // dispatcher refuses a self-escalation anyway (it would be an immediate
     // one-link cycle), so offering it would only let someone configure a
-    // no-op. A stored target that is no longer in the list — the id carries
-    // no foreign key, so the action it points at can simply have been
-    // deleted — is re-added below as a flagged option rather than silently
-    // dropped on the next save.
+    // no-op. A stored target that is no longer in the list — deleting an
+    // action stores the negative of its id here, and the id carries no
+    // foreign key — is re-added below as a flagged option rather than
+    // silently dropped on the next save.
     const escalationTargets = (Array.isArray(actions) ? actions : [])
         .filter((a) => a && a.id != null && !(existing && a.id === action.id))
         .slice()
@@ -791,7 +801,7 @@ function ActionEditor({ action, actions, manage, onClose, onSaved }) {
                                 ))}
                                 {targetMissing ? (
                                     <option value={String(escalateToActionId)}>
-                                        {`#${escalateToActionId} — action no longer exists`}
+                                        {`#${Math.abs(escalateToActionId)} — action no longer exists`}
                                     </option>
                                 ) : null}
                             </select>
@@ -808,8 +818,11 @@ function ActionEditor({ action, actions, manage, onClose, onSaved }) {
                                         until you pick another.{' '}
                                     </span>
                                 ) : null}
-                                A disabled target never fires; the target sends under its own
-                                conditions and limits.
+                                A disabled target never fires. A channel problem reaches the
+                                target whatever the target's own conditions say. A Log problem
+                                reaches it only if its conditions name Log, and the chain stops at
+                                the first target that doesn't. The target's own storm control
+                                limits apply.
                             </div>
                         </div>
                         <div className="field span-2">
@@ -823,8 +836,8 @@ function ActionEditor({ action, actions, manage, onClose, onSaved }) {
                     <SectionLabel>Conditions</SectionLabel>
                     <ConditionBuilder value={conditions} onChange={setConditions} />
                     <div className="sn-hint">
-                        All rows must match (AND); with no rows the action fires for every event
-                        its mode covers.
+                        All rows must match (AND); with no rows the action fires for every channel
+                        event its mode covers. {LOG_ROUTING_HINT}
                     </div>
 
                     <SectionLabel>Delivery — {typeMeta.label}</SectionLabel>

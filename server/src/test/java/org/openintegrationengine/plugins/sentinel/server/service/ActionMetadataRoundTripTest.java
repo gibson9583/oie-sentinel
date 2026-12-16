@@ -41,6 +41,7 @@ class ActionMetadataRoundTripTest {
             repository.when(() -> ActionRepository.getAction(1)).thenAnswer(i -> stored.get());
             Action target = new Action(); target.setId(7); target.setName("Escalation pager");
             repository.when(() -> ActionRepository.listActions(null)).thenAnswer(i -> List.of(stored.get(), target));
+            repository.when(() -> ActionRepository.getAction(7)).thenReturn(target); // a save checks the target exists
             repository.when(() -> ActionRepository.updateAction(any(Action.class))).thenAnswer(i -> {
                 stored.set(i.getArgument(0));
                 return null;
@@ -73,6 +74,7 @@ class ActionMetadataRoundTripTest {
                 MockedStatic<SentinelAuditLog> audit = mockStatic(SentinelAuditLog.class);
                 MockedStatic<SettingsCrypto> crypto = mockStatic(SettingsCrypto.class)) {
             crypto.when(() -> SettingsCrypto.encrypt("new-key")).thenReturn("encrypted-key");
+            repository.when(() -> ActionRepository.getAction(7)).thenReturn(new Action()); // the escalation target
             repository.when(() -> ActionRepository.insertAction(any(Action.class))).thenAnswer(i -> {
                 Action inserted = i.getArgument(0);
                 inserted.setId(9);

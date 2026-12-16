@@ -5,19 +5,13 @@
  */
 package org.openintegrationengine.plugins.sentinel.server.alert;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import com.fasterxml.jackson.databind.JsonNode;
-
 import org.openintegrationengine.plugins.sentinel.server.engine.ScopeResolver;
-import org.openintegrationengine.plugins.sentinel.server.util.Json;
 import org.openintegrationengine.plugins.sentinel.shared.model.Action;
 import org.openintegrationengine.plugins.sentinel.shared.model.Severity;
 
@@ -51,13 +45,28 @@ import org.openintegrationengine.plugins.sentinel.shared.model.Severity;
  *       resolved live via {@link ScopeResolver#strictTagChannelIds(String)}, same
  *       live-resolution contract as CHANNEL_GROUP)</li>
  *   <li>{@code EVENT_TYPE} — {@code =} only ({@code PROBLEM} or
- *       {@code RESOLVED}; lifecycle gating normally belongs to
+ *       {@code RESOLVED}, or {@code NOTIFICATION} for a Log monitor's
+ *       notifications; lifecycle gating normally belongs to
  *       {@code operationMode}, this exists for BOTH-mode actions that still
  *       want one condition row to differ)</li>
  * </ul>
  *
- * <p>{@code value} is a string, or an array of strings for {@code IN}.
- * Error policy is fail-closed per row: an unknown field, unknown operator,
+ * <p>A server problem (a LOG_EVENTS alert) belongs to no channel, so
+ * {@code CHANNEL}, {@code CHANNEL_GROUP} and {@code CHANNEL_TAG} rows never
+ * match it, whatever the operator. That includes {@code !=}: "not channel X"
+ * is a statement about a channel, and an action filtered to channels must
+ * not start receiving server alerts because the server is not channel X.</p>
+ *
+ * <p>A server alert also needs the action to name it (see {@link #namesLog}):
+ * a {@code MONITOR_TYPE} row with {@code =} or {@code IN} naming its type, or
+ * a {@code MONITOR} row with {@code =} or {@code IN} naming its monitor. So an
+ * action with no conditions, or only Severity, Event type or {@code !=} rows,
+ * never gets one; actions from before Log monitors existed keep receiving
+ * exactly what they did.</p>
+ *
+ * <p>{@code value} is a string, or an array of strings for {@code IN}. Rows
+ * are read by {@link ActionConditions}, which every other reader of a
+ * condition uses too. Error policy is fail-closed per row: an unknown field, unknown operator,
  * unparseable value, or malformed condition JSON logs a warning and does NOT
  * match. A condition the operator wrote but Sentinel cannot understand must
  * not silently become "always fire" — mis-routing a DISASTER page to a quiet
@@ -84,29 +93,65 @@ public final class ActionConditionMatcher {
     // Scope lookup uncertainty deliberately propagates: callers defer delivery
     // rather than negating an unknown membership into an allowed exclusion.
     public static boolean matches(Action action, AlertPayload payload) {
-        String conditionJson = action != null ? action.getConditionJson() : null;
-        if (conditionJson == null || conditionJson.isBlank()) {
-            return true;
-        }
+        ActionConditions conditions = ActionConditions.of(action);
+        return isServer(payload)
+                ? namesLog(conditions, monitorTypeOf(payload), payload.getMonitorId()) && rowsMatch(conditions, payload, action)
+                : rowsMatch(conditions, payload, action);
+    }
 
-        JsonNode root;
-        try {
-            root = Json.mapper().readTree(conditionJson);
-        } catch (Exception e) {
-            log.warn("Condition JSON of {} does not parse; treating as non-matching (fail closed): {}",
-                    label(action), e.getMessage());
+    /**
+     * Whether the action names this server alert: a {@code MONITOR_TYPE} row
+     * with {@code =} or {@code IN} naming its monitor type, or a
+     * {@code MONITOR} row with {@code =} or {@code IN} naming its monitor, and
+     * no channel, channel group or channel tag row, whatever that row's
+     * operator. Escalation targets need it too: they skip their own
+     * conditions, but a server alert reaches only an action that names it.
+     */
+    public static boolean namesLog(Action action, AlertPayload payload) {
+        return namesLog(ActionConditions.of(action), monitorTypeOf(payload), payload.getMonitorId());
+    }
+
+    /**
+     * The rule itself, for a server alert from a monitor of this type and id;
+     * {@link ServerAlertReach} asks it of every Log monitor an action could
+     * name, so the save-time check is this rule and nothing else.
+     */
+    static boolean namesLog(ActionConditions conditions, String monitorType, Integer monitorId) {
+        if (conditions.shape() != ActionConditions.Shape.ROWS || conditions.hasChannelRow()) {
             return false;
         }
-        if (root == null || root.isNull()) {
-            return true;
+        String id = monitorId == null ? null : String.valueOf(monitorId);
+        for (ActionConditions.Row row : conditions.rows()) {
+            String actual = row.field() == ActionConditions.Field.MONITOR_TYPE ? monitorType
+                    : row.field() == ActionConditions.Field.MONITOR ? id : null;
+            for (String candidate : row.named()) {
+                if (ActionConditions.same(candidate, actual)) {
+                    return true;
+                }
+            }
         }
-        if (!root.isArray()) {
-            log.warn("Condition JSON of {} is not an array; treating as non-matching (fail closed)",
-                    label(action));
-            return false;
-        }
+        return false;
+    }
 
-        for (JsonNode row : root) {
+    private static String monitorTypeOf(AlertPayload payload) {
+        return payload.getMonitorType() != null ? payload.getMonitorType().name() : null;
+    }
+
+    private static boolean rowsMatch(ActionConditions conditions, AlertPayload payload, Action action) {
+        switch (conditions.shape()) {
+            case NONE:
+                return true;
+            case UNREADABLE:
+                log.warn("Condition JSON of {} does not parse; treating as non-matching (fail closed)", label(action));
+                return false;
+            case NOT_ARRAY:
+                log.warn("Condition JSON of {} is not an array; treating as non-matching (fail closed)",
+                        label(action));
+                return false;
+            default:
+                break;
+        }
+        for (ActionConditions.Row row : conditions.rows()) {
             if (!rowMatches(row, payload, action)) {
                 return false;
             }
@@ -116,50 +161,49 @@ public final class ActionConditionMatcher {
     }
 
     /** Evaluates one {@code {field, operator, value}} row (see class Javadoc for the policy). */
-    private static boolean rowMatches(JsonNode row, AlertPayload payload, Action action) {
-        if (row == null || !row.isObject()) {
+    private static boolean rowMatches(ActionConditions.Row row, AlertPayload payload, Action action) {
+        if (!row.isObject()) {
             log.warn("Condition row of {} is not an object; failing the condition", label(action));
             return false;
         }
-        String field = text(row.get("field"));
-        String operator = text(row.get("operator"));
-        JsonNode value = row.get("value");
-        if (field == null || operator == null) {
+        if (row.field() == ActionConditions.Field.MISSING || row.operator() == ActionConditions.Operator.MISSING) {
             log.warn("Condition row of {} is missing field/operator; failing the condition", label(action));
             return false;
         }
 
-        switch (field.toUpperCase(Locale.ROOT)) {
-            case "SEVERITY":
-                return severityMatches(operator, value, payload, action);
-            case "MONITOR_TYPE":
-                return nameMatches(operator, value,
-                        payload.getMonitorType() != null ? payload.getMonitorType().name() : null,
-                        action, "MONITOR_TYPE");
-            case "MONITOR":
+        switch (row.field()) {
+            case SEVERITY:
+                return severityMatches(row, payload, action);
+            case MONITOR_TYPE:
+                return nameMatches(row, monitorTypeOf(payload), action);
+            case MONITOR:
                 // Monitor ids are integers, but the row's value arrives as
-                // JSON strings/numbers — nameMatches's case-insensitive
-                // string equality is exact for digit strings.
-                return nameMatches(operator, value, String.valueOf(payload.getMonitorId()),
-                        action, "MONITOR");
-            case "CHANNEL":
-                return channelMatches(operator, value, payload.getChannelId(), action);
-            case "CHANNEL_GROUP":
-                return groupMatches(operator, value, payload.getChannelId(), action);
-            case "CHANNEL_TAG":
-                return tagMatches(operator, value, payload.getChannelId(), action);
-            case "EVENT_TYPE":
-                if (isOp(operator, "=")) {
-                    String expected = single(value, action, "EVENT_TYPE");
-                    return expected != null && expected.equalsIgnoreCase(payload.getEventType());
+                // JSON strings/numbers; text equality is exact for digit strings.
+                return nameMatches(row, String.valueOf(payload.getMonitorId()), action);
+            case CHANNEL:
+                return !isServer(payload) && channelMatches(row, payload.getChannelId(), action);
+            case CHANNEL_GROUP:
+                return !isServer(payload) && groupMatches(row, payload.getChannelId(), action);
+            case CHANNEL_TAG:
+                return !isServer(payload) && tagMatches(row, payload.getChannelId(), action);
+            case EVENT_TYPE:
+                if (row.operator() == ActionConditions.Operator.EQ) {
+                    String expected = single(row, action);
+                    return expected != null && ActionConditions.same(expected, payload.getEventType());
                 }
-                log.warn("Condition row of {}: EVENT_TYPE only supports '='; got '{}'", label(action), operator);
+                log.warn("Condition row of {}: EVENT_TYPE only supports '='; got '{}'", label(action),
+                        row.operatorText());
                 return false;
             default:
                 log.warn("Condition row of {} has unknown field '{}'; failing the condition",
-                        label(action), field);
+                        label(action), row.fieldText());
                 return false;
         }
+    }
+
+    /** Whether the payload is about the server rather than a channel (see class Javadoc). */
+    private static boolean isServer(AlertPayload payload) {
+        return payload.subject() != null && payload.subject().isServer();
     }
 
     /**
@@ -167,68 +211,70 @@ public final class ActionConditionMatcher {
      * {@link Severity} declaration order is the severity order — the usual
      * "notify me for HIGH and worse" rule in one row.
      */
-    private static boolean severityMatches(String operator, JsonNode value, AlertPayload payload,
-            Action action) {
+    private static boolean severityMatches(ActionConditions.Row row, AlertPayload payload, Action action) {
         Severity actual = payload.getSeverity();
         if (actual == null) {
             // A payload without a severity cannot satisfy a severity
             // condition; fail closed rather than guess.
             return false;
         }
-        if (isOp(operator, ">=")) {
-            String expected = single(value, action, "SEVERITY");
-            Severity threshold = parseSeverity(expected, action);
+        if (row.operator() == ActionConditions.Operator.GE) {
+            Severity threshold = parseSeverity(single(row, action), action);
             return threshold != null && actual.ordinal() >= threshold.ordinal();
         }
-        return nameMatches(operator, value, actual.name(), action, "SEVERITY");
+        return nameMatches(row, actual.name(), action);
     }
 
     /**
      * Generic {@code =}/{@code !=}/{@code IN} over an enum-name-like actual
-     * value; comparison is case-insensitive because condition JSON is
+     * value; comparison ignores ASCII case because condition JSON is
      * hand-written and {@code "high"} obviously means {@code HIGH}.
      */
-    private static boolean nameMatches(String operator, JsonNode value, String actual, Action action,
-            String field) {
-        if (isOp(operator, "=")) {
-            String expected = single(value, action, field);
-            return expected != null && expected.equalsIgnoreCase(actual);
-        }
-        if (isOp(operator, "!=")) {
-            String expected = single(value, action, field);
-            return expected != null && !expected.equalsIgnoreCase(actual);
-        }
-        if (isOp(operator, "IN")) {
-            for (String candidate : values(value)) {
-                if (candidate.equalsIgnoreCase(actual)) {
-                    return true;
-                }
+    private static boolean nameMatches(ActionConditions.Row row, String actual, Action action) {
+        switch (row.operator()) {
+            case EQ: {
+                String expected = single(row, action);
+                return expected != null && ActionConditions.same(expected, actual);
             }
-            return false;
+            case NE: {
+                String expected = single(row, action);
+                return expected != null && !ActionConditions.same(expected, actual);
+            }
+            case IN:
+                for (String candidate : row.values()) {
+                    if (ActionConditions.same(candidate, actual)) {
+                        return true;
+                    }
+                }
+                return false;
+            default:
+                log.warn("Condition row of {}: {} does not support operator '{}'", label(action), row.field(),
+                        row.operatorText());
+                return false;
         }
-        log.warn("Condition row of {}: {} does not support operator '{}'", label(action), field, operator);
-        return false;
     }
 
     /**
      * CHANNEL comparison — exact (case-sensitive) id equality, because
      * channel ids are opaque UUIDs, not human-typed names.
      */
-    private static boolean channelMatches(String operator, JsonNode value, String channelId,
-            Action action) {
-        if (isOp(operator, "=")) {
-            String expected = single(value, action, "CHANNEL");
-            return expected != null && expected.equals(channelId);
+    private static boolean channelMatches(ActionConditions.Row row, String channelId, Action action) {
+        switch (row.operator()) {
+            case EQ: {
+                String expected = single(row, action);
+                return expected != null && expected.equals(channelId);
+            }
+            case NE: {
+                String expected = single(row, action);
+                return expected != null && !Objects.equals(expected, channelId);
+            }
+            case IN:
+                return channelId != null && row.values().contains(channelId);
+            default:
+                log.warn("Condition row of {}: CHANNEL does not support operator '{}'", label(action),
+                        row.operatorText());
+                return false;
         }
-        if (isOp(operator, "!=")) {
-            String expected = single(value, action, "CHANNEL");
-            return expected != null && !Objects.equals(expected, channelId);
-        }
-        if (isOp(operator, "IN")) {
-            return channelId != null && values(value).contains(channelId);
-        }
-        log.warn("Condition row of {}: CHANNEL does not support operator '{}'", label(action), operator);
-        return false;
     }
 
     /**
@@ -237,29 +283,31 @@ public final class ActionConditionMatcher {
      * every evaluation (see class Javadoc for why live resolution is a
      * feature, not a cost worth caching away at this volume).
      */
-    private static boolean groupMatches(String operator, JsonNode value, String channelId,
-            Action action) {
+    private static boolean groupMatches(ActionConditions.Row row, String channelId, Action action) {
         if (channelId == null) {
             return false;
         }
-        if (isOp(operator, "=")) {
-            String groupId = single(value, action, "CHANNEL_GROUP");
-            return groupId != null && isMember(groupId, channelId);
-        }
-        if (isOp(operator, "!=")) {
-            String groupId = single(value, action, "CHANNEL_GROUP");
-            return groupId != null && !isMember(groupId, channelId);
-        }
-        if (isOp(operator, "IN")) {
-            for (String groupId : values(value)) {
-                if (isMember(groupId, channelId)) {
-                    return true;
-                }
+        switch (row.operator()) {
+            case EQ: {
+                String groupId = single(row, action);
+                return groupId != null && isMember(groupId, channelId);
             }
-            return false;
+            case NE: {
+                String groupId = single(row, action);
+                return groupId != null && !isMember(groupId, channelId);
+            }
+            case IN:
+                for (String groupId : row.values()) {
+                    if (isMember(groupId, channelId)) {
+                        return true;
+                    }
+                }
+                return false;
+            default:
+                log.warn("Condition row of {}: CHANNEL_GROUP does not support operator '{}'", label(action),
+                        row.operatorText());
+                return false;
         }
-        log.warn("Condition row of {}: CHANNEL_GROUP does not support operator '{}'", label(action), operator);
-        return false;
     }
 
     /** True iff the channel is currently a member of the group (unknown group = empty set = no). */
@@ -273,29 +321,31 @@ public final class ActionConditionMatcher {
      * the payload's channel is resolved against the live tag definition on
      * every evaluation, exactly like CHANNEL_GROUP.
      */
-    private static boolean tagMatches(String operator, JsonNode value, String channelId,
-            Action action) {
+    private static boolean tagMatches(ActionConditions.Row row, String channelId, Action action) {
         if (channelId == null) {
             return false;
         }
-        if (isOp(operator, "=")) {
-            String tagId = single(value, action, "CHANNEL_TAG");
-            return tagId != null && isTagged(tagId, channelId);
-        }
-        if (isOp(operator, "!=")) {
-            String tagId = single(value, action, "CHANNEL_TAG");
-            return tagId != null && !isTagged(tagId, channelId);
-        }
-        if (isOp(operator, "IN")) {
-            for (String tagId : values(value)) {
-                if (isTagged(tagId, channelId)) {
-                    return true;
-                }
+        switch (row.operator()) {
+            case EQ: {
+                String tagId = single(row, action);
+                return tagId != null && isTagged(tagId, channelId);
             }
-            return false;
+            case NE: {
+                String tagId = single(row, action);
+                return tagId != null && !isTagged(tagId, channelId);
+            }
+            case IN:
+                for (String tagId : row.values()) {
+                    if (isTagged(tagId, channelId)) {
+                        return true;
+                    }
+                }
+                return false;
+            default:
+                log.warn("Condition row of {}: CHANNEL_TAG does not support operator '{}'", label(action),
+                        row.operatorText());
+                return false;
         }
-        log.warn("Condition row of {}: CHANNEL_TAG does not support operator '{}'", label(action), operator);
-        return false;
     }
 
     /** True iff the channel currently bears the tag (unknown tag = empty set = no). */
@@ -309,7 +359,7 @@ public final class ActionConditionMatcher {
             return null;
         }
         try {
-            return Severity.valueOf(name.toUpperCase(Locale.ROOT));
+            return Severity.valueOf(ActionConditions.asciiUpper(name));
         } catch (IllegalArgumentException e) {
             log.warn("Condition row of {} has unknown severity '{}'; failing the condition",
                     label(action), name);
@@ -318,60 +368,18 @@ public final class ActionConditionMatcher {
     }
 
     /**
-     * Extracts the single scalar value an {@code =}/{@code !=}/{@code >=}
-     * row needs; a missing value (or an array where a scalar belongs — the
-     * first element is NOT silently picked) logs and returns {@code null},
-     * which every caller treats as a failed row.
+     * The single scalar value an {@code =}/{@code !=}/{@code >=} row needs; a
+     * missing value (or an array where a scalar belongs — the first element
+     * is NOT silently picked) logs and returns {@code null}, which every
+     * caller treats as a failed row.
      */
-    private static String single(JsonNode value, Action action, String field) {
-        if (value == null || value.isNull() || value.isArray() || value.isObject()) {
+    private static String single(ActionConditions.Row row, Action action) {
+        String value = row.single();
+        if (value == null) {
             log.warn("Condition row of {}: {} needs a single scalar value; failing the condition",
-                    label(action), field);
-            return null;
+                    label(action), row.field());
         }
-        return text(value);
-    }
-
-    /**
-     * Extracts the value list an {@code IN} row uses: a scalar is treated as
-     * a one-element list (forgiving the common hand-edit of writing
-     * {@code "value": "X"} with {@code IN}), an array contributes its scalar
-     * elements, anything else contributes nothing — and an empty list simply
-     * never matches.
-     */
-    private static List<String> values(JsonNode value) {
-        List<String> result = new ArrayList<>();
-        if (value == null || value.isNull()) {
-            return result;
-        }
-        if (value.isArray()) {
-            for (JsonNode element : value) {
-                String text = text(element);
-                if (text != null) {
-                    result.add(text);
-                }
-            }
-        } else {
-            String text = text(value);
-            if (text != null) {
-                result.add(text);
-            }
-        }
-        return result;
-    }
-
-    /** Case-insensitive operator comparison ("in" means "IN" in hand-written JSON). */
-    private static boolean isOp(String operator, String expected) {
-        return expected.equalsIgnoreCase(operator.trim());
-    }
-
-    /** Scalar node to trimmed text; {@code null} for null/container/blank nodes. */
-    private static String text(JsonNode node) {
-        if (node == null || node.isNull() || node.isArray() || node.isObject()) {
-            return null;
-        }
-        String text = node.asText().trim();
-        return text.isEmpty() ? null : text;
+        return value;
     }
 
     /** Identifies the action in warnings so an operator can find the bad condition. */

@@ -43,6 +43,31 @@ class ActionDispatcherEscalationActionTimeTest {
         }
     }
 
+    /**
+     * An admin's Log action escalating into a restricted manager's channel
+     * action: the Log problem stops before it. A target that names Log gets it.
+     */
+    @Test
+    void aLogProblemEscalatesOnlyIntoATargetThatNamesLog() {
+        try (Scenario s = new Scenario()) {
+            String namesLog = "[{\"field\":\"MONITOR_TYPE\",\"operator\":\"=\",\"value\":\"LOG_EVENTS\"}]";
+            s.stored.get(1).setConditionJson(namesLog);
+            s.stored.get(2).setConditionJson("[{\"field\":\"CHANNEL\",\"operator\":\"=\",\"value\":\"channel-a\"}]");
+            s.runLog();
+            s.runLog();
+            assertEquals(List.of(), s.sent, "the channel action never gets the Log problem");
+            assertEquals(List.of(1), s.rows.stream().map(ActionDispatchLog::getActionId).toList());
+
+            s.stored.get(2).setConditionJson("[]");
+            s.runLog();
+            assertEquals(List.of(), s.sent, "nor does a catch-all action");
+
+            s.stored.get(2).setConditionJson(namesLog);
+            s.runLog();
+            assertEquals(List.of(2), s.sent, "a target that names Log gets it");
+        }
+    }
+
     @Test
     void alreadyNotifiedIntermediateDoesNotNeedAnIndependentSubscription() {
         try (Scenario s = new Scenario()) {
@@ -401,6 +426,18 @@ class ActionDispatcherEscalationActionTimeTest {
             ActionDispatcher.runRepeatCheck(event, new AlertPayload(71L, 7, "monitor", MonitorType.INACTIVITY,
                     "channel-a", "Channel A", null, Severity.HIGH, "PROBLEM", "problem",
                     event.getOpenedTime(), "{}"));
+        }
+
+        /** The same event as a Log problem: no channel, from a Log monitor. */
+        void runLog() {
+            event.setSubjectType(SubjectType.SERVER);
+            event.setChannelId(null);
+            event.setMonitorId(8);
+            Monitor log = new Monitor();
+            log.setId(8);
+            log.setName("Log errors");
+            log.setMonitorType(MonitorType.LOG_EVENTS);
+            ActionDispatcher.runRepeatCheck(event, AlertPayload.of(event, log, "PROBLEM"));
         }
 
         @Override

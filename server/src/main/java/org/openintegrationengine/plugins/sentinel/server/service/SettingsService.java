@@ -5,12 +5,20 @@
  */
 package org.openintegrationengine.plugins.sentinel.server.service;
 
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.mirth.connect.server.controllers.ConfigurationController;
+import com.mirth.connect.server.mybatis.KeyValuePair;
+import com.mirth.connect.server.util.SqlConfig;
 
 import org.openintegrationengine.plugins.sentinel.server.engine.SentinelScheduler;
+import org.openintegrationengine.plugins.sentinel.server.log.LogPipeline;
 import org.openintegrationengine.plugins.sentinel.shared.SentinelServletInterface;
 import org.openintegrationengine.plugins.sentinel.shared.model.SentinelSettings;
 
@@ -53,12 +61,21 @@ public final class SettingsService {
     private static final String KEY_SAMPLE_RETENTION = "retention.sample.days";
     private static final String KEY_TREND_RETENTION = "retention.trend.days";
     private static final String KEY_RESOLVED_ALERT_RETENTION = "retention.resolvedalert.days";
+    private static final String KEY_LOG_QUEUE_CAPACITY = "log.queue.capacity";
+
+    private static final Set<String> LOG_WINDOW_KEYS =
+            Set.of(KEY_COLLECTOR_INTERVAL, KEY_EVALUATOR_INTERVAL, KEY_SAMPLE_RETENTION);
+    private static final Set<String> LOG_FLUSH_KEYS = Set.of(KEY_COLLECTOR_INTERVAL, KEY_LOG_QUEUE_CAPACITY);
+    private static final Set<String> RETENTION_KEYS =
+            Set.of(KEY_SAMPLE_RETENTION, KEY_TREND_RETENTION, KEY_RESOLVED_ALERT_RETENTION);
 
     private static final int COLLECTOR_MIN = 10, COLLECTOR_MAX = 600;
     private static final int EVALUATOR_MIN = 30, EVALUATOR_MAX = 3600;
     private static final int SAMPLE_MIN = 1, SAMPLE_MAX = 90;
     private static final int TREND_MIN = 7, TREND_MAX = 3650;
     private static final int RESOLVED_MIN = 7, RESOLVED_MAX = 3650;
+    // Below 100 an ordinary burst drops lines; at 10,000 the queue of capped lines stays near 160 MB at worst.
+    private static final int LOG_QUEUE_MIN = 100, LOG_QUEUE_MAX = 10_000;
 
     private SettingsService() {
     }
@@ -85,7 +102,62 @@ public final class SettingsService {
                 defaults.getTrendRetentionDays(), TREND_MIN, TREND_MAX));
         settings.setResolvedAlertRetentionDays(readInt(KEY_RESOLVED_ALERT_RETENTION,
                 defaults.getResolvedAlertRetentionDays(), RESOLVED_MIN, RESOLVED_MAX));
+        settings.setLogQueueCapacity(readInt(KEY_LOG_QUEUE_CAPACITY,
+                defaults.getLogQueueCapacity(), LOG_QUEUE_MIN, LOG_QUEUE_MAX));
         return settings;
+    }
+
+    /**
+     * Reads the three settings that determine Log window results in one database read.
+     * The engine controller returns null on a failed read as well as a missing value.
+     * Query its mapper directly so only missing or invalid settings use defaults.
+     * A database error must reach the evaluator before it advances its window cursor.
+     */
+    public static SentinelSettings readLogWindowSettings() {
+        Map<String, String> values = readProperties(LOG_WINDOW_KEYS);
+        SentinelSettings settings = new SentinelSettings();
+        settings.setCollectorIntervalSeconds(parseInt(KEY_COLLECTOR_INTERVAL, values.get(KEY_COLLECTOR_INTERVAL),
+                settings.getCollectorIntervalSeconds(), COLLECTOR_MIN, COLLECTOR_MAX));
+        settings.setEvaluatorIntervalSeconds(parseInt(KEY_EVALUATOR_INTERVAL, values.get(KEY_EVALUATOR_INTERVAL),
+                settings.getEvaluatorIntervalSeconds(), EVALUATOR_MIN, EVALUATOR_MAX));
+        settings.setSampleRetentionDays(parseInt(KEY_SAMPLE_RETENTION, values.get(KEY_SAMPLE_RETENTION),
+                settings.getSampleRetentionDays(), SAMPLE_MIN, SAMPLE_MAX));
+        return settings;
+    }
+
+    /** Reads the live Log queue capacity and collector interval, propagating database failures. */
+    public static SentinelSettings readLogFlushSettings() {
+        Map<String, String> values = readProperties(LOG_FLUSH_KEYS);
+        SentinelSettings settings = new SentinelSettings();
+        settings.setCollectorIntervalSeconds(parseInt(KEY_COLLECTOR_INTERVAL, values.get(KEY_COLLECTOR_INTERVAL),
+                settings.getCollectorIntervalSeconds(), COLLECTOR_MIN, COLLECTOR_MAX));
+        settings.setLogQueueCapacity(parseInt(KEY_LOG_QUEUE_CAPACITY, values.get(KEY_LOG_QUEUE_CAPACITY),
+                settings.getLogQueueCapacity(), LOG_QUEUE_MIN, LOG_QUEUE_MAX));
+        return settings;
+    }
+
+    /** Reads the cutoffs together so a read failure cannot authorize a shorter retention. */
+    public static SentinelSettings readRetentionSettings() {
+        Map<String, String> values = readProperties(RETENTION_KEYS);
+        SentinelSettings settings = new SentinelSettings();
+        settings.setSampleRetentionDays(parseInt(KEY_SAMPLE_RETENTION, values.get(KEY_SAMPLE_RETENTION),
+                settings.getSampleRetentionDays(), SAMPLE_MIN, SAMPLE_MAX));
+        settings.setTrendRetentionDays(parseInt(KEY_TREND_RETENTION, values.get(KEY_TREND_RETENTION),
+                settings.getTrendRetentionDays(), TREND_MIN, TREND_MAX));
+        settings.setResolvedAlertRetentionDays(parseInt(KEY_RESOLVED_ALERT_RETENTION,
+                values.get(KEY_RESOLVED_ALERT_RETENTION), settings.getResolvedAlertRetentionDays(),
+                RESOLVED_MIN, RESOLVED_MAX));
+        return settings;
+    }
+
+    private static Map<String, String> readProperties(Set<String> keys) {
+        List<KeyValuePair> rows = SqlConfig.getInstance().getSqlSessionManager().selectList(
+                "Configuration.selectFilteredPropertiesForCategory", Map.of("category", GROUP, "propertyKeys", keys));
+        Map<String, String> values = new HashMap<>();
+        for (KeyValuePair row : rows) {
+            values.put(row.getKey(), row.getValue());
+        }
+        return values;
     }
 
     /**
@@ -109,14 +181,17 @@ public final class SettingsService {
         requireRange("sampleRetentionDays", settings.getSampleRetentionDays(), SAMPLE_MIN, SAMPLE_MAX);
         requireRange("trendRetentionDays", settings.getTrendRetentionDays(), TREND_MIN, TREND_MAX);
         requireRange("resolvedAlertRetentionDays", settings.getResolvedAlertRetentionDays(), RESOLVED_MIN, RESOLVED_MAX);
+        requireRange("logQueueCapacity", settings.getLogQueueCapacity(), LOG_QUEUE_MIN, LOG_QUEUE_MAX);
 
         saveAndVerify(KEY_COLLECTOR_INTERVAL, settings.getCollectorIntervalSeconds());
         saveAndVerify(KEY_EVALUATOR_INTERVAL, settings.getEvaluatorIntervalSeconds());
         saveAndVerify(KEY_SAMPLE_RETENTION, settings.getSampleRetentionDays());
         saveAndVerify(KEY_TREND_RETENTION, settings.getTrendRetentionDays());
         saveAndVerify(KEY_RESOLVED_ALERT_RETENTION, settings.getResolvedAlertRetentionDays());
+        saveAndVerify(KEY_LOG_QUEUE_CAPACITY, settings.getLogQueueCapacity());
 
         SentinelScheduler.getInstance().reschedule(settings);
+        LogPipeline.get().resize(settings.getLogQueueCapacity());
         SentinelAuditLog.settingsUpdated(userId, settings);
         return settings;
     }
@@ -135,6 +210,10 @@ public final class SettingsService {
             log.warn("Failed to read Sentinel property '{}'; using default {}", key, defaultValue, e);
             return defaultValue;
         }
+        return parseInt(key, raw, defaultValue, min, max);
+    }
+
+    private static int parseInt(String key, String raw, int defaultValue, int min, int max) {
         if (raw == null || raw.isBlank()) {
             return defaultValue;
         }

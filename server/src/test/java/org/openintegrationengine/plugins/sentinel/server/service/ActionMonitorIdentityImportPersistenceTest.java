@@ -32,7 +32,8 @@ class ActionMonitorIdentityImportPersistenceTest extends MonitorIdentityDatabase
         clearRows();
         Monitor destination = MonitorService.create(monitor("1", "{}", null), 99);
         assertNotEquals(source.getId(), destination.getId());
-        Action stale = ActionService.create(action("Recipient", condition("=", source.getId().toString())), 99);
+        // Written before a save refused a monitor id no monitor has.
+        Action stale = legacyAction("Recipient", condition("=", source.getId().toString()));
         assertFalse(matches(stale, destination.getId()));
 
         var result = ExportImportService.importDocument(exported, 99);

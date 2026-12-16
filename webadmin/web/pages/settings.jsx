@@ -23,7 +23,8 @@ const React = platform.React;
 
 // Field metadata; min/max mirror SettingsService's server-side ranges
 // (collector 10..600, evaluator 30..3600, sample 1..90, trend 7..3650,
-// resolvedAlert 7..3650) so the hints match what a 400 would enforce.
+// resolvedAlert 7..3650, logQueue 100..10000) so the hints match what a 400
+// would enforce. Every field is sent on save; one left out would reset.
 const SETTINGS_FIELDS = [
     {
         key: 'collectorIntervalSeconds',
@@ -41,7 +42,7 @@ const SETTINGS_FIELDS = [
         key: 'sampleRetentionDays',
         label: 'Sample retention (days)',
         min: 1, max: 90,
-        hint: 'How long raw activity samples are kept. Range 1–90.',
+        hint: 'How long Sentinel keeps raw activity samples, Log counts, and any matched lines stored with them. Range 1–90.',
     },
     {
         key: 'trendRetentionDays',
@@ -53,7 +54,14 @@ const SETTINGS_FIELDS = [
         key: 'resolvedAlertRetentionDays',
         label: 'Resolved alert retention (days)',
         min: 7, max: 3650,
-        hint: 'How long resolved problems are kept. Range 7–3650.',
+        hint: 'How long Sentinel keeps resolved problems and notifications, including notifications still pending delivery. Range 7–3650.',
+    },
+    {
+        key: 'logQueueCapacity',
+        label: 'Log queue capacity (lines)',
+        min: 100, max: 10000,
+        hint: 'Log lines held for Log monitors before new ones are dropped. Takes effect within one '
+            + 'collector interval. Range 100 to 10,000.',
     },
 ];
 
@@ -215,8 +223,9 @@ function ExportImportPanel() {
             <div className="panel-body">
                 <div className="sn-hint" style={{ marginBottom: 10, lineHeight: 1.55 }}>
                     <div>
-                        The export carries every monitor, action, and maintenance window as one JSON
-                        document.
+                        Export saves monitors, actions, and maintenance windows in one JSON document.
+                        If your channel access is restricted, the export omits Log monitors. Import skips
+                        actions with unresolved references to those monitors.
                     </div>
                     <div style={{ marginTop: 4 }}>
                         Import matches entities by <b>name</b>: known names are updated, new names

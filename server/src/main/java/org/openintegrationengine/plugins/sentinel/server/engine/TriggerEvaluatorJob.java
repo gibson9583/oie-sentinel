@@ -13,6 +13,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 import org.quartz.DisallowConcurrentExecution;
 import org.quartz.Job;
@@ -20,9 +21,11 @@ import org.quartz.JobExecutionContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.mirth.connect.server.controllers.ConfigurationController;
 
 import org.openintegrationengine.plugins.sentinel.server.alert.ActionDispatcher;
 import org.openintegrationengine.plugins.sentinel.server.alert.AlertPayload;
+import org.openintegrationengine.plugins.sentinel.server.alert.MatchedLines;
 import org.openintegrationengine.plugins.sentinel.server.db.AlertEventRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.AlertLifecycleTransaction;
 import org.openintegrationengine.plugins.sentinel.server.db.LeaseFence;
@@ -34,13 +37,20 @@ import org.openintegrationengine.plugins.sentinel.server.evaluate.ChannelStateEv
 import org.openintegrationengine.plugins.sentinel.server.evaluate.ConnectionStatusEvaluator;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.ErrorRateEvaluator;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.EvaluationOutcome;
+import org.openintegrationengine.plugins.sentinel.server.evaluate.LogLateCounts;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.InactivityEvaluator;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.LowVolumeEvaluator;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.QueueDepthEvaluator;
+import org.openintegrationengine.plugins.sentinel.server.log.LogMatchCounter;
+import org.openintegrationengine.plugins.sentinel.server.log.LogNotifications;
+import org.openintegrationengine.plugins.sentinel.server.service.SettingsService;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertEvent;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertStatus;
 import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
+import org.openintegrationengine.plugins.sentinel.shared.model.MonitorKind;
 import org.openintegrationengine.plugins.sentinel.shared.model.MonitorType;
+import org.openintegrationengine.plugins.sentinel.shared.model.SentinelSettings;
+import org.openintegrationengine.plugins.sentinel.shared.model.SubjectType;
 import org.openintegrationengine.plugins.sentinel.shared.model.TriggerState;
 import org.openintegrationengine.plugins.sentinel.shared.model.TriggerStatus;
 
@@ -65,7 +75,9 @@ import org.openintegrationengine.plugins.sentinel.shared.model.TriggerStatus;
  *   <li>Run the type-specific evaluator: one outcome per channel, except
  *       CONNECTION_STATUS which yields one per connector
  *       ({@code metadataId}) unless the monitor's {@code rollup} config
- *       collapses the channel to a single {@code null}-metadata outcome.</li>
+ *       collapses the channel to a single {@code null}-metadata outcome.
+ *       A Log monitor skips scope resolution; {@link LogMonitorEvaluation}
+ *       decides its outcome, for the server subject.</li>
  *   <li>Apply each outcome to its trigger state (see
  *       {@link #applyOutcome}).</li>
  *   <li>Auto-resolve open problems whose subject left the monitored set —
@@ -97,6 +109,7 @@ import org.openintegrationengine.plugins.sentinel.shared.model.TriggerStatus;
 public class TriggerEvaluatorJob implements Job {
 
     private static final Logger log = LoggerFactory.getLogger(TriggerEvaluatorJob.class);
+    private static final PendingNotificationRetries notificationRetries = new PendingNotificationRetries();
 
     /**
      * Message used when a problem is auto-resolved because its channel left
@@ -131,12 +144,28 @@ public class TriggerEvaluatorJob implements Job {
             "Channel is no longer in this monitor's scope (deleted, or removed from the group/tag)";
 
     /**
+     * Message used when a problem is auto-resolved because its subject kind
+     * no longer matches its monitor's type. MonitorService refuses that type
+     * change, so only a direct database edit gets here.
+     */
+    private static final String SUBJECT_KIND_CHANGED_MESSAGE =
+            "Monitor kind changed between Log and Channel; this problem is no longer evaluated";
+
+    /**
      * Quartz entry point. Catches {@link Throwable} deliberately: an
      * evaluator tick must never propagate anything into the scheduler
      * thread, and the next tick gets a fresh chance anyway.
      */
     @Override
     public void execute(JobExecutionContext context) {
+        // The scheduler's first tick fires inside the plugin's start(), before
+        // the engine deploys its channels. A tick then would send Channel
+        // actions to channels that are not deployed yet, a failure that
+        // completes the pending notification for good, and would judge every
+        // channel as undeployed. The next tick tries again.
+        if (!engineStarted()) {
+            return;
+        }
         // Every node schedules this job; only the lease holder runs it. Two
         // evaluators against one database would race read-modify-write on the
         // same trigger rows and can both open an alert for the same breach.
@@ -155,24 +184,48 @@ public class TriggerEvaluatorJob implements Job {
     }
 
     /**
+     * Whether the engine has finished starting. Mirth.startup() sets
+     * STATUS_ENGINE_STARTING, starts the plugins, sets STATUS_INITIAL_DEPLOY
+     * while it deploys the channels, and sets STATUS_OK after that deploy,
+     * also when the deploy failed. getStatus(false) skips the engine's
+     * database check and reports UNAVAILABLE once the engine has stopped.
+     */
+    private static boolean engineStarted() {
+        try {
+            return ConfigurationController.getInstance().getStatus(false) == ConfigurationController.STATUS_OK;
+        } catch (Throwable t) {
+            log.error("Could not read the engine's status; this Sentinel evaluator tick is skipped", t);
+            return false;
+        }
+    }
+
+    /**
      * One full evaluation pass at a single instant. {@code now} is fixed
      * once so every trigger in the tick judges the same windows and every
      * timestamp written this tick agrees.
      */
     private static void runTick(Instant now, LeaseFence fence) {
         List<Monitor> monitors = MonitorRepository.listMonitors(null, null, Boolean.TRUE, null);
+        Supplier<SentinelSettings> settings = new TickLogWindowSettings();
 
         for (Monitor monitor : orderByDependency(monitors)) {
             if (!SentinelLeadership.recheckFence(fence)) return;
             try {
-                evaluateMonitor(monitor, now, fence);
-            } catch (Exception e) {
-                log.error("Evaluation failed for monitor {} ({})", monitor.getId(), monitor.getName(), e);
+                evaluateMonitor(monitor, now, fence, settings);
+            } catch (VirtualMachineError fatal) {
+                throw fatal;
+            } catch (Throwable t) {
+                // One monitor's failure, an Error included, doesn't end the tick for the others.
+                log.error("Evaluation failed for monitor {} ({})", monitor.getId(), monitor.getName(), t);
             }
         }
 
         retryPendingProblems(fence);
+        if (!SentinelLeadership.recheckFence(fence)) {
+            return;
+        }
         retryPendingResolutions(fence);
+        retryPendingNotifications(fence);
         CollectorState.getInstance().recordEvaluatorRun(now);
     }
 
@@ -221,6 +274,88 @@ public class TriggerEvaluatorJob implements Job {
                 log.error("Failed to enqueue pending resolution for alert event {}",
                         event.getId(), t);
             }
+        }
+    }
+
+    private static void retryPendingNotifications(LeaseFence fence) {
+        try {
+            notificationRetries.retry(fence);
+        } catch (RuntimeException failure) {
+            log.error("Failed to read pending notifications", failure);
+        }
+    }
+
+    /**
+     * Pages the high-volume notification outbox after ordinary alert work is
+     * queued. A sweep walks a fixed ID range so held rows cannot trap the
+     * cursor at the oldest page or wait forever behind new arrivals.
+     */
+    static final class PendingNotificationRetries {
+        // Two default producer flushes per page. Fast workers can free room
+        // for follow-up pages, but one evaluator tick still has a fixed cap.
+        private static final int PAGE_SIZE = 2 * (LogMatchCounter.MAX_OCCURRENCES + 1);
+        private static final int MAX_PAGES = 4;
+        private LeaseFence fence;
+        private long after;
+        private long through;
+        private boolean includedNewArrivals;
+
+        synchronized void retry(LeaseFence current) {
+            if (!current.equals(fence)) {
+                fence = current;
+                finishSweep();
+            }
+            for (int page = 0; page < MAX_PAGES; page++) {
+                int limit = Math.min(PAGE_SIZE, ActionDispatcher.notificationRetryCapacity());
+                if (limit == 0 || !SentinelLeadership.recheckFence(current)) {
+                    return;
+                }
+                if (through == 0) {
+                    through = AlertEventRepository.latestPendingNotificationId();
+                    if (through == 0) {
+                        return;
+                    }
+                }
+                List<AlertEvent> events = AlertEventRepository.listPendingNotificationAlertEvents(after, through, limit);
+                for (AlertEvent event : events) {
+                    if (ActionDispatcher.notificationRetryCapacity() == 0 || !SentinelLeadership.recheckFence(current)) {
+                        return;
+                    }
+                    try {
+                        Monitor monitor = MonitorRepository.getMonitor(event.getMonitorId());
+                        ActionDispatcher.onAlertOpened(event, AlertPayload.of(event, monitor, LogNotifications.EVENT_TYPE));
+                    } catch (VirtualMachineError fatal) {
+                        throw fatal;
+                    } catch (Throwable failure) {
+                        log.error("Failed to enqueue pending notification for alert event {}", event.getId(), failure);
+                    }
+                    after = event.getId();
+                }
+                if (events.size() < limit || after == through) {
+                    // Spend spare capacity on arrivals beyond this sweep once.
+                    // The disjoint ranges prevent retries of the same row in this tick.
+                    if (!includedNewArrivals && page + 1 < MAX_PAGES
+                            && (ActionDispatcher.notificationRetryCapacity() == 0
+                            || !SentinelLeadership.recheckFence(current))) {
+                        return;
+                    }
+                    long newest = includedNewArrivals || page + 1 == MAX_PAGES
+                            ? 0 : AlertEventRepository.latestPendingNotificationId();
+                    if (newest <= through) {
+                        finishSweep();
+                        return;
+                    }
+                    after = through;
+                    through = newest;
+                    includedNewArrivals = true;
+                }
+            }
+        }
+
+        private void finishSweep() {
+            after = 0;
+            through = 0;
+            includedNewArrivals = false;
         }
     }
 
@@ -297,10 +432,39 @@ public class TriggerEvaluatorJob implements Job {
      * grants {@link #applyOutcome} no authority to resolve an open alert.</p>
      */
     static void evaluateMonitor(Monitor monitor, Instant now) {
-        evaluateMonitor(monitor, now, SentinelLeadership.captureFence());
+        evaluateMonitor(monitor, now, SentinelLeadership.captureFence(), new TickLogWindowSettings());
     }
 
-    private static void evaluateMonitor(Monitor monitor, Instant now, LeaseFence fence) {
+    /** Shares one read, including a failed read, among the Log windows in an evaluator tick. */
+    private static final class TickLogWindowSettings implements Supplier<SentinelSettings> {
+        private boolean read;
+        private SentinelSettings settings;
+
+        @Override
+        public SentinelSettings get() {
+            if (!read) {
+                read = true;
+                try {
+                    settings = SettingsService.readLogWindowSettings();
+                } catch (RuntimeException unavailable) {
+                    log.warn("Could not read Sentinel's Log window settings; skipping window evaluation this tick",
+                            unavailable);
+                }
+            }
+            return settings;
+        }
+    }
+
+    private static void evaluateMonitor(Monitor monitor, Instant now, LeaseFence fence,
+            Supplier<SentinelSettings> settings) {
+        // A Log monitor has one subject and no channel scope; the sweep then
+        // closes only rows of the wrong kind.
+        if (monitor.getMonitorType().kind() == MonitorKind.LOG) {
+            if (!SentinelLeadership.holdsFence(fence)) return;
+            LogMonitorEvaluation.evaluate(monitor, now, fence, settings);
+            autoResolveDepartedTriggers(monitor, Set.of(), null, Map.of(), now, fence);
+            return;
+        }
         // State monitors include undeployed channels. Connector monitors use
         // the shared deployment inventory, including paused and remote-only
         // channels. Activity monitors retain their started-channel gate.
@@ -495,14 +659,27 @@ public class TriggerEvaluatorJob implements Job {
                 applyOutcomeInTransaction(monitor, channelId, metadataId, outcome, now, afterCommit));
     }
 
+    /** The same state machine for any subject; the server subject has no channel or metadata id. */
+    static void applyOutcome(Monitor monitor, ProblemSubject subject, Integer metadataId,
+            EvaluationOutcome outcome, Instant now, LeaseFence fence) {
+        AlertLifecycleTransaction.execute(fence, afterCommit ->
+                applyOutcomeInTransaction(monitor, subject, metadataId, outcome, now, afterCommit));
+    }
+
     private static void applyOutcomeInTransaction(Monitor monitor, String channelId, Integer metadataId,
             EvaluationOutcome outcome, Instant now, List<Runnable> afterCommit) {
-        TriggerState state = TriggerStateRepository.getTriggerState(monitor.getId(), channelId, metadataId);
+        applyOutcomeInTransaction(monitor, ProblemSubject.channel(channelId), metadataId, outcome, now, afterCommit);
+    }
+
+    private static void applyOutcomeInTransaction(Monitor monitor, ProblemSubject subject, Integer metadataId,
+            EvaluationOutcome outcome, Instant now, List<Runnable> afterCommit) {
+        TriggerState state = subject.loadTriggerState(monitor.getId(), metadataId);
         boolean isNew = state == null;
         if (isNew) {
             state = new TriggerState();
             state.setMonitorId(monitor.getId());
-            state.setChannelId(channelId);
+            state.setSubjectType(subject.type());
+            state.setChannelId(subject.channelId());
             state.setMetadataId(metadataId);
             state.setState(TriggerStatus.INSUFFICIENT_DATA);
             state.setConsecutiveBreachCount(0);
@@ -511,18 +688,26 @@ public class TriggerEvaluatorJob implements Job {
 
         switch (outcome.getResult()) {
             case BREACH:
-                onBreach(monitor, state, channelId, metadataId, outcome, now, afterCommit);
+                onBreach(monitor, state, subject, metadataId, outcome, now, afterCommit);
                 break;
             case OK:
-                onOk(monitor, state, now, afterCommit);
+                if (LogMonitorEvaluation.keepsOpen(monitor, state, now)) {
+                    onHeldOpen(monitor, state, now, afterCommit);
+                } else {
+                    onOk(monitor, state, now, afterCommit);
+                }
                 break;
             case INSUFFICIENT_DATA:
+                if (LogMonitorEvaluation.timedOut(monitor, state, now)) {
+                    resolveOpenAlert(monitor, state, null, now, afterCommit);
+                }
                 onInsufficientData(monitor, state, now, afterCommit);
                 break;
         }
 
         state.setLastEvaluatedTime(now);
-        state.setLastValueJson(outcome.getValueJson());
+        state.setLastValueJson(subject.isServer()
+                ? MatchedLines.strip(outcome.getValueJson()) : outcome.getValueJson());
         if (isNew) {
             TriggerStateRepository.insertTriggerState(state);
         } else {
@@ -531,13 +716,14 @@ public class TriggerEvaluatorJob implements Job {
     }
 
     /** BREACH branch of {@link #applyOutcome} — see its Javadoc. */
-    private static void onBreach(Monitor monitor, TriggerState state, String channelId,
+    private static void onBreach(Monitor monitor, TriggerState state, ProblemSubject subject,
             Integer metadataId, EvaluationOutcome outcome, Instant now, List<Runnable> afterCommit) {
         int required = Math.max(1, monitor.getMinConsecutiveBreaches());
         if (state.getState() == TriggerStatus.PROBLEM) {
             AlertEvent open = state.getOpenAlertEventId() == null ? null
                     : AlertEventRepository.getAlertEvent(state.getOpenAlertEventId());
             if (open != null && open.getStatus() == AlertStatus.PROBLEM) {
+                LogMonitorEvaluation.addTo(monitor, state, outcome);
                 stillOpenPass(monitor, state, afterCommit);
                 return;
             }
@@ -548,9 +734,18 @@ public class TriggerEvaluatorJob implements Job {
             state.setOpenAlertEventId(null);
             state.setLastChangeTime(now);
         }
+        // A Log problem held open by its clear mode (trigger OK or
+        // INSUFFICIENT_DATA) is still open, so this breach is its last breach
+        // whether or not enough breaches have been counted to adopt it again.
+        // Otherwise a timed problem clears counting from an older breach.
+        LogMonitorEvaluation.addTo(monitor, state, outcome);
         state.setConsecutiveBreachCount(state.getConsecutiveBreachCount() + 1);
 
         if (state.getConsecutiveBreachCount() < required) {
+            if (subject.isServer()) {
+                // A retained Log problem still gets repeats and escalation while the breach count rebuilds.
+                stillOpenPass(monitor, state, afterCommit);
+            }
             return; // hysteresis still counting; no transition yet
         }
 
@@ -567,6 +762,7 @@ public class TriggerEvaluatorJob implements Job {
             if (retained != null && retained.getStatus() == AlertStatus.PROBLEM) {
                 state.setState(TriggerStatus.PROBLEM);
                 state.setLastChangeTime(now);
+                // This breach has already updated it, before the threshold.
                 stillOpenPass(monitor, state, afterCommit);
                 return;
             }
@@ -574,17 +770,19 @@ public class TriggerEvaluatorJob implements Job {
 
         // Persist the opening edge with its trigger. Current notification
         // policy is rechecked by the worker, including after maintenance ends.
-        boolean suppressed = NotificationSuppression.isSuppressed(monitor, channelId, now);
+        boolean suppressed = NotificationSuppression.isSuppressed(monitor, subject, now);
 
         AlertEvent event = new AlertEvent();
         event.setMonitorId(monitor.getId());
-        event.setChannelId(channelId);
+        event.setSubjectType(subject.type());
+        event.setChannelId(subject.channelId());
         event.setMetadataId(metadataId);
         event.setSeverity(monitor.getSeverity());
         event.setStatus(AlertStatus.PROBLEM);
         event.setMessage(outcome.getMessage());
         event.setOpenedTime(now);
-        event.setDetailsJson(outcome.getValueJson());
+        event.setDetailsJson(monitor.getMonitorType() == MonitorType.LOG_EVENTS
+                ? LogLateCounts.alertDetails(outcome.getValueJson()) : outcome.getValueJson());
         event.setSuppressed(suppressed);
         event.setProblemPending(true);
         AlertEventRepository.insertAlertEvent(event);
@@ -606,6 +804,16 @@ public class TriggerEvaluatorJob implements Job {
         }
         state.setState(TriggerStatus.OK);
         state.setConsecutiveBreachCount(0);
+    }
+
+    /** OK, but a Log problem a person or a timeout clears stays open and keeps its still-open pass. */
+    private static void onHeldOpen(Monitor monitor, TriggerState state, Instant now, List<Runnable> afterCommit) {
+        if (state.getState() != TriggerStatus.OK) {
+            state.setLastChangeTime(now);
+        }
+        state.setState(TriggerStatus.OK);
+        state.setConsecutiveBreachCount(0);
+        stillOpenPass(monitor, state, afterCommit);
     }
 
     /**
@@ -632,6 +840,35 @@ public class TriggerEvaluatorJob implements Job {
         state.setConsecutiveBreachCount(0);
         // openAlertEventId intentionally retained — see applyOutcome Javadoc.
         stillOpenPass(monitor, state, afterCommit);
+    }
+
+    /**
+     * A tick that judged nothing new, for a Log monitor whose counts haven't
+     * moved: no breach or OK is counted, but an open problem still gets its
+     * still-open pass (repeats and escalation), and one that clears after a
+     * set time clears when that time is up. Its trigger then reads as the
+     * last judged verdict did: OK after an OK, otherwise no data.
+     */
+    static void stillOpen(Monitor monitor, ProblemSubject subject, Instant now, LeaseFence fence) {
+        AlertLifecycleTransaction.execute(fence, afterCommit -> {
+            TriggerState state = subject.loadTriggerState(monitor.getId(), null);
+            if (state == null || state.getOpenAlertEventId() == null) {
+                return;
+            }
+            if (!LogMonitorEvaluation.timedOut(monitor, state, now)) {
+                stillOpenPass(monitor, state, afterCommit);
+                return;
+            }
+            resolveOpenAlert(monitor, state, null, now, afterCommit);
+            TriggerStatus next = "OK".equals(LogMonitorEvaluation.valueField(state.getLastValueJson(), "verdict"))
+                    ? TriggerStatus.OK : TriggerStatus.INSUFFICIENT_DATA;
+            if (state.getState() != next) {
+                state.setLastChangeTime(now);
+            }
+            state.setState(next);
+            state.setConsecutiveBreachCount(0);
+            TriggerStateRepository.updateTriggerState(state);
+        });
     }
 
     /**
@@ -669,7 +906,7 @@ public class TriggerEvaluatorJob implements Job {
      * statement does not touch the message column), which is what the
      * problem history should show.
      */
-    private static void resolveOpenAlert(Monitor monitor, TriggerState state,
+    static void resolveOpenAlert(Monitor monitor, TriggerState state,
             String overrideMessage, Instant now, List<Runnable> afterCommit) {
         AlertEvent event = AlertEventRepository.getAlertEvent(state.getOpenAlertEventId());
         if (event != null && event.getStatus() == AlertStatus.PROBLEM) {
@@ -730,6 +967,11 @@ public class TriggerEvaluatorJob implements Job {
      * channel absent from {@code evaluatedTriggers} was never judged, so none
      * of its rows are pruned — see {@link #evaluateMonitor}.</p>
      *
+     * <p>First, a row whose subject kind differs from the monitor's is closed
+     * with {@link #SUBJECT_KIND_CHANGED_MESSAGE}, and a server row on a server
+     * monitor never departs. Each row is judged on its own, so the listing's
+     * order (NULL channel ids sort differently by vendor) does not matter.</p>
+     *
      * @param evaluatedTriggers channel id to the metadata ids conclusively
      *                          evaluated for it this tick
      */
@@ -750,6 +992,7 @@ public class TriggerEvaluatorJob implements Job {
         boolean watchesConnections = monitor.getMonitorType() == MonitorType.CONNECTION_STATUS;
         Set<String> deployedChannels = watchesConnections
                 ? NodeLeaseRepository.listActiveDeployedChannelIds() : Set.of();
+        SubjectType monitorKind = ProblemSubject.forMonitor(monitor, null).type();
 
         for (TriggerState state : states) {
             if (!SentinelLeadership.holdsFence(fence)) return;
@@ -758,9 +1001,16 @@ public class TriggerEvaluatorJob implements Job {
             if (state.getOpenAlertEventId() == null) {
                 continue;
             }
+            ProblemSubject subject = ProblemSubject.of(state);
+            boolean kindChanged = subject.type() != monitorKind;
+            if (!kindChanged && subject.isServer()) {
+                continue; // evaluated every tick; the server cannot leave its monitor
+            }
 
             boolean channelDeparted;
-            if (monitor.getMonitorType() == MonitorType.CONNECTION_STATUS) {
+            if (kindChanged) {
+                channelDeparted = false; // not asked: the message below says why it closes
+            } else if (monitor.getMonitorType() == MonitorType.CONNECTION_STATUS) {
                 channelDeparted = (scopedChannelIds != null && !scopedChannelIds.contains(state.getChannelId()))
                         || !deployedChannels.contains(state.getChannelId());
             } else {
@@ -768,7 +1018,9 @@ public class TriggerEvaluatorJob implements Job {
             }
 
             String message;
-            if (channelDeparted) {
+            if (kindChanged) {
+                message = SUBJECT_KIND_CHANGED_MESSAGE;
+            } else if (channelDeparted) {
                 // "No longer started" is the right words for every type whose
                 // targets are the started channels. For CHANNEL_STATE it would
                 // be exactly backwards — not started is what that monitor is
@@ -803,15 +1055,14 @@ public class TriggerEvaluatorJob implements Job {
             }
 
             AlertLifecycleTransaction.execute(fence, afterCommit -> {
-                TriggerState current = TriggerStateRepository.getTriggerState(
-                        monitor.getId(), state.getChannelId(), state.getMetadataId());
+                TriggerState current = subject.loadTriggerState(monitor.getId(), state.getMetadataId());
                 if (current == null || !java.util.Objects.equals(
                         current.getOpenAlertEventId(), state.getOpenAlertEventId())) {
                     return;
                 }
                 // Deployment inventory may have changed since target discovery.
                 // Recheck a proposed undeployment inside the fenced transaction.
-                if (watchesConnections && !deployedChannels.contains(state.getChannelId())
+                if (watchesConnections && !kindChanged && !deployedChannels.contains(state.getChannelId())
                         && NodeLeaseRepository.listActiveDeployedChannelIds().contains(state.getChannelId())) {
                     return;
                 }

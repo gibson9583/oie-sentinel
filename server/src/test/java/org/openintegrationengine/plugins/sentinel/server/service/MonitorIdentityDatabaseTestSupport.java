@@ -115,6 +115,16 @@ abstract class MonitorIdentityDatabaseTestSupport {
         return MonitorRepository.insertMonitor(monitor);
     }
 
+    /** An action stored as it might have been before saves checked its monitor ids. */
+    static Action legacyAction(String name, String condition) {
+        Action action = action(name, condition);
+        action.setCreatedBy(99);
+        action.setCreatedTime(Instant.parse("2026-10-14T00:00:00Z"));
+        action.setUpdatedBy(99);
+        action.setUpdatedTime(action.getCreatedTime());
+        return ActionRepository.insertAction(action);
+    }
+
     static Action action(String name, String condition) {
         Action action = new Action();
         action.setName(name);

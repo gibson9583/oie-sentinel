@@ -7,21 +7,30 @@ package org.openintegrationengine.plugins.sentinel.server.service;
 
 import java.time.Instant;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.NoSuchElementException;
+import java.util.Set;
+import java.util.TreeSet;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import org.openintegrationengine.plugins.sentinel.server.alert.ActionConditions;
 import org.openintegrationengine.plugins.sentinel.server.alert.ActionDispatcher;
+import org.openintegrationengine.plugins.sentinel.server.alert.ServerAlertReach;
 import org.openintegrationengine.plugins.sentinel.server.alert.WebhookAlertSender;
 import org.openintegrationengine.plugins.sentinel.server.db.ActionRepository;
+import org.openintegrationengine.plugins.sentinel.server.db.AlertLifecycleTransaction;
+import org.openintegrationengine.plugins.sentinel.server.db.MonitorRepository;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
 import org.openintegrationengine.plugins.sentinel.shared.model.Action;
 import org.openintegrationengine.plugins.sentinel.shared.model.ActionTestResult;
+import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
+import org.openintegrationengine.plugins.sentinel.shared.model.MonitorKind;
 
 /**
  * Business rules for notification-action CRUD, including the secret
@@ -136,10 +145,81 @@ public final class ActionService {
         return create(action, userId, Runnable::run);
     }
 
+    /** A check of a save against the stored action ({@code null} for a create), run under the save's locks. */
+    public interface SaveCheck {
+        void check(Action existing, Action incoming);
+    }
+
+    /**
+     * A create whose check runs under its locks; see {@link #lockedSave}. With
+     * {@code hideLog}, for a caller with channel restrictions, a MONITOR row
+     * naming a Log monitor gets the answer for an id no monitor has.
+     */
+    public static Action createChecked(Action action, int userId, boolean hideLog, SaveCheck check) {
+        return lockedSave(null, action, check, afterCommit -> create(action, userId, hideLog, afterCommit));
+    }
+
+    /**
+     * An update whose check runs under its locks; see {@link #lockedSave}.
+     * {@code hideLog} as for a create, except for the Log monitors the stored
+     * action already names, which the caller sees in the action list.
+     */
+    public static Action updateChecked(int id, Action action, int userId, boolean hideLog, SaveCheck check) {
+        return lockedSave(id, action, check, afterCommit -> update(id, action, userId, hideLog, afterCommit));
+    }
+
+    /**
+     * One transaction for a save: it locks the monitor rows the action's
+     * MONITOR rows name (any operator) and then the action rows it writes and
+     * escalates to, each in ascending id order, as an import does; re-reads
+     * the stored action; runs the check; and writes. So no monitor the check
+     * relied on, and no escalation target, can be deleted between the check
+     * and the write: the delete waits, and then removes the id from this
+     * action like any other.
+     */
+    private static Action lockedSave(Integer id, Action incoming, SaveCheck check,
+            Function<Consumer<Runnable>, Action> write) {
+        Action[] saved = new Action[1];
+        AlertLifecycleTransaction.execute(afterCommit -> {
+            namedMonitorIds(incoming).forEach(MonitorRepository::lockMonitor);
+            Set<Integer> actions = new TreeSet<>();
+            if (id != null) actions.add(id);
+            if (incoming != null && incoming.getEscalateToActionId() != null && incoming.getEscalateToActionId() > 0) {
+                actions.add(incoming.getEscalateToActionId());
+            }
+            actions.forEach(ActionRepository::lockAction);
+            check.check(id == null ? null : getUnredacted(id), incoming);
+            saved[0] = write.apply(afterCommit::add);
+        });
+        return saved[0];
+    }
+
+    /** The monitor ids an action's MONITOR rows name, whatever the operator, in ascending order. */
+    private static Set<Integer> namedMonitorIds(Action action) {
+        Set<Integer> ids = new TreeSet<>();
+        if (action == null) {
+            return ids;
+        }
+        for (ActionConditions.Row row : ActionConditions.of(action).rows()) {
+            if (row.field() == ActionConditions.Field.MONITOR) {
+                for (String value : row.values()) {
+                    if (ActionConditions.isMonitorId(value)) {
+                        ids.add(Integer.parseInt(value));
+                    }
+                }
+            }
+        }
+        return ids;
+    }
+
     /** Import defers the audit event until its entry transaction commits. */
     static Action create(Action action, int userId, Consumer<Runnable> afterCommit) {
+        return create(action, userId, false, afterCommit);
+    }
+
+    private static Action create(Action action, int userId, boolean hideLog, Consumer<Runnable> afterCommit) {
         prepareSecrets(action, null);
-        validate(action, null);
+        validate(action, null, hideLog ? Set.of() : null);
         Instant now = Instant.now();
         action.setId(null);
         action.setCreatedBy(userId);
@@ -174,9 +254,15 @@ public final class ActionService {
 
     /** Import defers the audit event until its entry transaction commits. */
     static Action update(int id, Action action, int userId, Consumer<Runnable> afterCommit) {
+        return update(id, action, userId, false, afterCommit);
+    }
+
+    private static Action update(int id, Action action, int userId, boolean hideLog,
+            Consumer<Runnable> afterCommit) {
         Action existing = getUnredacted(id);
+        requireNewSecretsForLogAlerts(action, existing);
         prepareSecrets(action, existing);
-        validate(action, id);
+        validate(action, id, hideLog ? namedMonitorIds(existing) : null);
         action.setId(id);
         action.setCreatedBy(existing.getCreatedBy());
         action.setCreatedTime(existing.getCreatedTime());
@@ -197,9 +283,33 @@ public final class ActionService {
      * @throws NoSuchElementException if no action has that id
      */
     public static void delete(int id, int userId) {
-        Action existing = getUnredacted(id);
-        ActionRepository.deleteAction(id);
-        SentinelAuditLog.actionDeleted(userId, existing);
+        deleteChecked(id, userId, stored -> { });
+    }
+
+    /** A check of a delete against the stored action, run under the delete's locks. */
+    public interface DeleteCheck {
+        void check(Action stored);
+    }
+
+    /**
+     * A delete whose check runs under its locks, with the stored action as it
+     * is then, so no save can change the action between the check and the
+     * delete; see {@code ActionRepository.deleteAction(int, Consumer)}.
+     */
+    public static void deleteChecked(int id, int userId, DeleteCheck check) {
+        getUnredacted(id); // an id no action has gets its 404 before any lock
+        Action[] deleted = new Action[1];
+        List<Action> escalating = ActionRepository.deleteAction(id, stored -> {
+            if (stored == null) {
+                throw new NoSuchElementException("No action with id " + id);
+            }
+            check.check(stored);
+            deleted[0] = stored;
+        });
+        SentinelAuditLog.actionDeleted(userId, deleted[0]);
+        for (Action source : escalating) {
+            SentinelAuditLog.actionEscalationTargetDeleted(userId, source, deleted[0]);
+        }
     }
 
     /**
@@ -452,6 +562,50 @@ public final class ActionService {
     }
 
     /**
+     * A change that lets an action receive Log alerts can't keep the action's
+     * stored secrets (webhook URL, body template, headers, SNS credentials):
+     * whoever set those chose them for an action that never got Log alerts,
+     * and the new destination is the editor's choice to make in full. So each
+     * masked value must be entered again; the check costs a read of the
+     * monitors only when the body keeps one.
+     *
+     * @throws IllegalArgumentException naming the values to enter again
+     */
+    static void requireNewSecretsForLogAlerts(Action action, Action existing) {
+        List<String> kept = keptSecrets(action);
+        if (kept.isEmpty() || !ServerAlertReach.mayNameLog(action)) {
+            return;
+        }
+        ServerAlertReach reach = ServerAlertReach.current();
+        if (reach.namesLog(action) && !reach.namesLog(existing)) {
+            throw new IllegalArgumentException("This change lets the action receive Log alerts, so its stored "
+                    + "values can't be kept: enter " + String.join(", ", kept) + " again");
+        }
+    }
+
+    /** The secret slots whose value is the redaction marker, meaning "keep the stored value". */
+    static List<String> keptSecrets(Action action) {
+        List<String> kept = new ArrayList<>();
+        if (action == null || action.getConfigJson() == null || action.getConfigJson().isBlank()) {
+            return kept;
+        }
+        JsonNode config;
+        try {
+            config = Json.mapper().readTree(action.getConfigJson());
+        } catch (Exception e) {
+            return kept;
+        }
+        if (config.isObject()) {
+            for (SecretSlot slot : secretSlots(config)) {
+                if (REDACTED.equals(slot.read(config))) {
+                    kept.add(slot.field);
+                }
+            }
+        }
+        return kept;
+    }
+
+    /**
      * The existing action's stored config as a JSON object — the source of
      * the "keep the stored value" side of the marker round trip — or
      * {@code null} on create and for an unparsable stored document (treated
@@ -476,9 +630,9 @@ public final class ActionService {
      * config requirements. Like monitors, the dispatch path is deliberately
      * tolerant at send time — so this is the gate that keeps an EMAIL action
      * without recipients or an SNS action without a topic from ever being
-     * stored.
+     * stored. For {@code logMonitorsShown} see {@link #validateCondition}.
      */
-    private static void validate(Action action, Integer selfId) {
+    private static void validate(Action action, Integer selfId, Set<Integer> logMonitorsShown) {
         if (action == null) {
             throw new IllegalArgumentException("Action body is required");
         }
@@ -497,9 +651,21 @@ public final class ActionService {
         if (action.getMaxRepeats() != null && action.getMaxRepeats() < 0) {
             throw new IllegalArgumentException("maxRepeats must not be negative");
         }
-        validateCondition(action);
+        validateCondition(action, logMonitorsShown);
         validateConfig(action);
+        validateEscalationTarget(action);
         requireUniqueName(action.getName(), selfId);
+    }
+
+    /**
+     * A positive escalation target must be an action that exists. A negative
+     * one is how a deleted target is kept (see {@code Action}), and stays.
+     */
+    private static void validateEscalationTarget(Action action) {
+        Integer target = action.getEscalateToActionId();
+        if (target != null && target > 0 && ActionRepository.getAction(target) == null) {
+            throw new IllegalArgumentException("The escalation target, action " + target + ", doesn't exist");
+        }
     }
 
     /**
@@ -507,8 +673,12 @@ public final class ActionService {
      * value} rows) and normalizes an absent condition to {@code "[]"} —
      * the column is NOT NULL, and an empty array is the canonical
      * "matches everything".
+     *
+     * @param logMonitorsShown {@code null} for a caller who sees every monitor;
+     *                         otherwise the only Log monitor ids the caller may
+     *                         name, every other one answered as missing
      */
-    private static void validateCondition(Action action) {
+    private static void validateCondition(Action action, Set<Integer> logMonitorsShown) {
         if (action.getConditionJson() == null || action.getConditionJson().isBlank()) {
             action.setConditionJson("[]");
             return;
@@ -522,6 +692,22 @@ public final class ActionService {
         if (!condition.isArray()) {
             throw new IllegalArgumentException("Action condition must be a JSON array of condition rows");
         }
+        // A monitor id no monitor has is refused for every caller, so an
+        // editor opened before a delete can't write the deleted id back. A Log
+        // monitor's id gets the same answer, at the same point, for a caller
+        // who can't see it, so the answer doesn't tell which Log ids exist.
+        for (Integer monitorId : namedMonitorIds(action)) {
+            Monitor monitor = MonitorRepository.getMonitor(monitorId);
+            if (monitor == null || logMonitorsShown != null && isLog(monitor)
+                    && !logMonitorsShown.contains(monitorId)) {
+                throw new IllegalArgumentException("A Monitor condition names monitor " + monitorId
+                        + ", which doesn't exist");
+            }
+        }
+    }
+
+    private static boolean isLog(Monitor monitor) {
+        return monitor.getMonitorType() != null && monitor.getMonitorType().kind() != MonitorKind.CHANNEL;
     }
 
     /** Parses the config and applies the per-type required-field rules. */
