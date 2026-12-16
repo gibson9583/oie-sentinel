@@ -38,12 +38,6 @@ class KnownFailureTest {
                 },
                 () -> KnownFailure.isIssue77(ISSUE_77, EXPECTED, 2)));
         assertTrue(out.startsWith("NOTE: sqlserver paging failed as known (gibson9583/oie-sentinel#77"), out);
-
-        out = captured(() -> KnownFailure.ORACLE_TIMESTAMP.check("oracle", "live state", () -> {
-            throw new RepositoryException(new ClassCastException(
-                    "class oracle.sql.TIMESTAMP cannot be cast to class java.sql.Timestamp"));
-        }));
-        assertTrue(out.startsWith("NOTE: oracle live state failed as known (gibson9583/oie-sentinel#76"), out);
     }
 
     @Test
@@ -105,10 +99,6 @@ class KnownFailureTest {
                 () -> { throw new AssertionError("a real failure"); }));
         assertThrows(IllegalStateException.class, () -> KnownFailure.SQL_SERVER_PAGING.check("sqlserver", "paging",
                 () -> { throw new IllegalStateException("not the issue's failure"); }));
-        assertThrows(ClassCastException.class, () -> KnownFailure.ORACLE_TIMESTAMP.check("oracle", "live state",
-                () -> { throw new ClassCastException("some other cast"); }));
-        assertThrows(RepositoryException.class, () -> KnownFailure.ORACLE_TIMESTAMP.check("postgres", "live state",
-                () -> { throw new RepositoryException(new ClassCastException("oracle.sql.TIMESTAMP")); }));
     }
 
     private static String captured(KnownFailure.Check check) throws Exception {
