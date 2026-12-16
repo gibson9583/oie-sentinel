@@ -62,16 +62,21 @@ class MatchSampleMapperContractTest {
         String range = " AND sample_time >= ? AND sample_time <= ? ";
         MappedStatement counts = mapper.getMappedStatement("Sentinel.listMatchSampleCounts");
         BoundSql node = counts.getBoundSql(Map.of("monitorId", 7));
-        assertEquals("SELECT node_id, sample_time, match_count, second_counts, complete "
+        assertEquals("SELECT id, node_id, sample_time, match_count, second_counts, complete "
                 + where + "IS NULL" + range + "ORDER BY node_id, sample_time, id", normalized(node), vendor);
         assertEquals(List.of("monitorId", "from", "to"), properties(node.getParameterMappings()), vendor);
+        BoundSql late = counts.getBoundSql(Map.of("monitorId", 7, "nodeId", "node-b", "after", 10));
+        assertEquals("SELECT id, node_id, sample_time, match_count, second_counts, complete "
+                + where + "IS NULL" + range + "AND node_id = ? AND id > ? AND match_count > 0 "
+                + "ORDER BY node_id, sample_time, id", normalized(late), vendor);
+        assertEquals(List.of("monitorId", "from", "to", "nodeId", "after"), properties(late.getParameterMappings()), vendor);
         List<ResultMapping> nodeColumns = counts.getResultMaps().get(0).getResultMappings();
-        assertEquals(List.of("node_id", "sample_time", "match_count", "second_counts", "complete"),
+        assertEquals(List.of("id", "node_id", "sample_time", "match_count", "second_counts", "complete"),
                 columns(nodeColumns), vendor);
-        assertEquals(Timestamp.class, nodeColumns.get(1).getJavaType(), vendor + " sample_time must map to Timestamp");
+        assertEquals(Timestamp.class, nodeColumns.get(2).getJavaType(), vendor + " sample_time must map to Timestamp");
         // Derby and Oracle hand a CLOB back as a Clob, not a String.
         assertEquals(vendor.equals("derby") || vendor.equals("oracle"),
-                nodeColumns.get(3).getTypeHandler() instanceof ClobStringTypeHandler, vendor + " second_counts type handler");
+                nodeColumns.get(4).getTypeHandler() instanceof ClobStringTypeHandler, vendor + " second_counts type handler");
     }
 
     @ParameterizedTest

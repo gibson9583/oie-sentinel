@@ -169,7 +169,7 @@ function ProblemInline({ problem, channelNameOf, onBack }) {
                     <div style={{ color: 'var(--err)', marginBottom: 8 }}>
                         Could not load detail: {detail.error}{' '}
                         <button type="button" className="btn btn-sm" aria-label="Retry loading the problem detail"
-                            onClick={detail.reload}>Retry</button>
+                            onClick={detail.refresh}>Retry</button>
                     </div>
                 ) : null}
                 <MetaRow label="Monitor">

@@ -303,9 +303,10 @@ export function viewIsActive() {
  *
  * refresh() re-reads like reload() but quietly: the data and any earlier error
  * stay as they are until the new answer arrives, so a poll does not flash a
- * loading state or hide a standing error while it is in flight.
+ * loading state or hide a standing error while it is in flight. Set
+ * discardDataOnError when a failed read invalidates the previous answer.
  */
-export function useApi(fn, deps) {
+export function useApi(fn, deps, { discardDataOnError = false } = {}) {
     const [state, setState] = React.useState({ data: null, error: null, loading: true });
     const [tick, setTick] = React.useState(0);
     const quietRef = React.useRef(false);
@@ -315,7 +316,10 @@ export function useApi(fn, deps) {
         else setState((s) => ({ ...s, loading: true, error: null }));
         Promise.resolve().then(fn).then(
             (data) => { if (!cancelled) setState({ data, error: null, loading: false }); },
-            (e) => { if (!cancelled) setState((s) => ({ ...s, error: errText(e), loading: false })); },
+            (e) => {
+                if (!cancelled) setState((s) => ({ data: discardDataOnError ? null : s.data,
+                    error: errText(e), loading: false }));
+            },
         );
         return () => { cancelled = true; };
         // eslint-disable-next-line react-hooks/exhaustive-deps

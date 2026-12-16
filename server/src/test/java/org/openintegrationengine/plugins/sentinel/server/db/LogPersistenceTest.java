@@ -71,10 +71,13 @@ class LogPersistenceTest {
         MatchSampleRepository.insertSamples(List.of());
         MatchSampleRepository.insertSamples(null);
 
-        assertEquals(List.of(new MatchSample(null, "node-a", monitor.getId(), null, NOW, 3, null, false, seconds),
-                        new MatchSample(null, "node-a", monitor.getId(), null, NOW.plusSeconds(10), 0, null, true, null),
-                        new MatchSample(null, "node-b", monitor.getId(), null, NOW.plusSeconds(30), 0, null, true, null)),
-                MatchSampleRepository.listCountRows(monitor.getId(), NOW, NOW.plusSeconds(30)),
+        List<MatchSample> rows = MatchSampleRepository.listCountRows(monitor.getId(), NOW, NOW.plusSeconds(30));
+        assertEquals(3, rows.size());
+        rows.forEach(row -> assertNotNull(row.id()));
+        assertEquals(List.of(new MatchSample(rows.get(0).id(), "node-a", monitor.getId(), null, NOW, 3, null, false, seconds),
+                        new MatchSample(rows.get(1).id(), "node-a", monitor.getId(), null, NOW.plusSeconds(10), 0, null, true, null),
+                        new MatchSample(rows.get(2).id(), "node-b", monitor.getId(), null, NOW.plusSeconds(30), 0, null, true, null)),
+                rows,
                 "per-second counts round-trip; the matched lines are not read");
     }
 

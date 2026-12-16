@@ -2,7 +2,7 @@
 // and shows one with its matches, as text, with no acknowledge or resolve.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { load, nodes, deep, textOf, renderHtml } from './harness.mjs';
+import { load, nodes, deep, textOf, renderHtml, mountHooks, settle } from './harness.mjs';
 
 const mod = await load('web/pages/notifications.jsx',
     'export { platform, notificationParams, NotificationTable, NotificationBody };'
@@ -181,3 +181,112 @@ test('a filter change that fails or is still loading leaves none of the previous
     const refreshing = renderWith(UNFILTERED, { data: previous, error: null, loading: true });
     assert.equal(rowsOf(refreshing), 1, 'a refresh of the same filter keeps its rows');
 });
+
+for (const label of ['Retry', 'Refresh']) {
+    test(`${label} keeps failed notification rows hidden until a fresh list arrives`, async () => {
+        const previous = { ...note, message: 'Previous notification' };
+        const fresh = { ...note, id: note.id + 1, message: 'New notification' };
+        const result = (item) => JSON.stringify({ items: [item], total: 1 });
+        const get = mod.platform.api.get;
+        let answer = async () => result(previous);
+        mod.platform.api.get = (path) => path.endsWith('/notifications') ? answer() : Promise.resolve([]);
+        const view = mountHooks(mod, mod.NotificationsPage);
+        const button = (tree, text) => tree.find((node) => node?.type === 'button' && textOf(node) === text);
+        const rows = (tree) => tree.filter((node) => node?.type === 'tr' && node.props.onClick);
+        try {
+            view.render();
+            await settle();
+            const loaded = view.render();
+            assert.equal(rows(loaded).length, 1);
+
+            let reject;
+            answer = () => new Promise((_, rejectRead) => { reject = rejectRead; });
+            button(loaded, 'Refresh').props.onClick();
+            view.render();
+            await settle();
+            assert.equal(rows(view.render()).length, 1, 'the same filters keep their rows before a failure');
+            reject(new Error('HTTP 403 Forbidden'));
+            await settle();
+            const failed = view.render();
+            assert.match(textOf(failed), /Could not load notifications/);
+            assert.equal(rows(failed).length, 0);
+
+            let deliver;
+            answer = () => new Promise((resolve) => { deliver = resolve; });
+            button(failed, label).props.onClick();
+            view.render();
+            await settle();
+            const pending = view.render();
+            assert.equal(rows(pending).length, 0);
+            assert.doesNotMatch(textOf(pending), /Previous notification|1-1 of 1/);
+
+            deliver(result(fresh));
+            await settle();
+            const recovered = view.render();
+            assert.equal(rows(recovered).length, 1);
+            assert.match(textOf(recovered), /New notification/);
+            assert.doesNotMatch(textOf(recovered), /Previous notification/);
+        } finally {
+            view.unmount();
+            mod.platform.api.get = get;
+        }
+    });
+}
+
+for (const [before, after, page, lastPage] of [[45, 25, 1, 0], [75, 50, 2, 1], [45, 0, 1, 0]]) {
+    test(`a refresh moves to page ${lastPage + 1} when retention reduces notifications from ${before} to ${after}`,
+        async () => {
+            const result = (total, index) => {
+                const start = index * 25;
+                const size = Math.max(0, Math.min(total - start, 25));
+                const items = Array.from({ length: size }, (_, i) => ({ ...note, id: start + i + 1 }));
+                return JSON.stringify({ items, total });
+            };
+            const get = mod.platform.api.get;
+            const requested = [];
+            let pruned = false;
+            let deliver;
+            mod.platform.api.get = async (path, params) => {
+                if (!path.endsWith('/notifications')) return [];
+                requested.push(params.page);
+                if (pruned && params.page === lastPage) return new Promise((resolve) => { deliver = resolve; });
+                return result(pruned ? after : before, params.page);
+            };
+            const view = mountHooks(mod, mod.NotificationsPage);
+            const button = (tree, label) => tree.find((node) => node?.type === 'button' && textOf(node) === label);
+            try {
+                view.render();
+                await settle();
+                for (let index = 0; index < page; index++) {
+                    button(view.render(), 'Next ›').props.onClick();
+                    view.render();
+                    await settle();
+                }
+                pruned = true;
+                button(view.render(), 'Refresh').props.onClick();
+                view.render();
+                await settle();
+                const pending = textOf(view.render());
+                assert.match(pending, /Loading notifications/);
+                assert.doesNotMatch(pending, /No notifications|\d+-\d+ of \d+/);
+                view.render();
+                await settle();
+                assert.deepEqual(requested.slice(-2), [page, lastPage]);
+                assert.equal(typeof deliver, 'function');
+                assert.doesNotMatch(textOf(view.render()), /No notifications|\d+-\d+ of \d+/);
+
+                deliver(result(after, lastPage));
+                await settle();
+                const loaded = textOf(view.render());
+                if (after === 0) {
+                    assert.match(loaded, /No notifications/);
+                    assert.match(loaded, /0 of 0/);
+                } else {
+                    assert.match(loaded, new RegExp(`${lastPage * 25 + 1}-${after} of ${after}`));
+                }
+            } finally {
+                view.unmount();
+                mod.platform.api.get = get;
+            }
+        });
+}

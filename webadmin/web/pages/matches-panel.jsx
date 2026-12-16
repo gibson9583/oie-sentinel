@@ -103,8 +103,9 @@ export function MatchesPanel({ details, notification }) {
         ? Object.entries(d.perNode) : [];
     const matches = Array.isArray(d.matches) ? d.matches : null;
     const condition = conditionText(d);
-    // Several windows were checked at once, after a late check: say which one decided it.
     const severalWindows = typeof d.windows === 'number' && d.windows > 1;
+    // Late counts can decide a historical window even when no new window was checked.
+    const showInterval = severalWindows || d.lateBreach === true;
     return (
         <div>
             <table className="dt">
@@ -113,7 +114,7 @@ export function MatchesPanel({ details, notification }) {
                     <Row label="Matching lines">
                         {fmtNum(d.count)}
                         {d.windowSeconds != null ? (
-                            <span className="text-text-dim">{severalWindows
+                            <span className="text-text-dim">{showInterval
                                 ? ` in the ${fmtNum(d.windowSeconds)} seconds from ${fmtTime(d.windowStart)} to ${fmtTime(d.windowEnd)}`
                                 : ` in the last ${fmtNum(d.windowSeconds)} seconds`}</span>
                         ) : null}

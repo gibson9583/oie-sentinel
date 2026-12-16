@@ -387,6 +387,47 @@ class LogMonitorServiceTest {
                 "the stored row keeps them, so switching the option back on shows them again");
     }
 
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void aProblemMutationReturnsItsCommittedResultEvenWhenDisclosureCannotReadTheMonitor(
+            boolean resolve, boolean monitorLocked) throws Exception {
+        Monitor monitor = database.logMonitor("Log errors", "{\"includeMatches\":true}");
+        AlertEvent problem = open(monitor.getId(), null, Severity.HIGH, 60);
+        problem.setDetailsJson("{\"count\":1,\"matches\":[{\"message\":\"boom\"}]}");
+        long id = AlertEventRepository.insertAlertEvent(problem).getId();
+        AlertEvent result;
+        try (var connection = database.connection(); var sql = connection.createStatement();
+                var lock = connection.prepareStatement("UPDATE sentinel_monitor SET name = ? WHERE id = ?")) {
+            sql.execute("CALL SYSCS_UTIL.SYSCS_SET_DATABASE_PROPERTY('derby.locks.waitTimeout', '1')");
+            connection.setAutoCommit(false);
+            try {
+                if (monitorLocked) {
+                    lock.setString(1, "Name being edited");
+                    lock.setInt(2, monitor.getId());
+                    assertEquals(1, lock.executeUpdate());
+                }
+                result = resolve ? ProblemService.resolve(id, "reviewed", 42) : ProblemService.acknowledge(id, "reviewed", 42);
+            } finally {
+                connection.rollback();
+            }
+        }
+        AlertStatus expected = resolve ? AlertStatus.RESOLVED : AlertStatus.PROBLEM;
+        assertEquals(expected, result.getStatus());
+        assertEquals(42, result.getAcknowledgedBy());
+        assertEquals("reviewed", result.getAckComment());
+        JsonNode visible = Json.mapper().readTree(result.getDetailsJson());
+        assertEquals(1, visible.path("count").asInt());
+        if (monitorLocked) {
+            assertFalse(visible.has("matches"));
+        } else {
+            assertEquals("boom", visible.path("matches").path(0).path("message").asText());
+        }
+        AlertEvent stored = AlertEventRepository.getAlertEvent(id);
+        assertEquals(expected, stored.getStatus());
+        assertEquals(42, stored.getAcknowledgedBy());
+        assertEquals(problem.getDetailsJson(), stored.getDetailsJson());
+    }
+
     @Test
     void aLogProblemIsAuditedWithoutChannelAttributesAndAChannelProblemWithThem() {
         AlertEvent log = auditedEvent(null);

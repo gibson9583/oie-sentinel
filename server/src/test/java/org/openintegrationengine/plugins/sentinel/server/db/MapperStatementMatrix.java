@@ -755,6 +755,9 @@ final class MapperStatementMatrix {
             SqlSession session = sessions.openSession(connection);
             try {
                 Map<String, Object> parameters = parameters(seed);
+                if ("Sentinel.listMatchSampleCounts".equals(statementId)) {
+                    parameters.put("after", 0L);
+                }
                 avoidDestructiveFixtureDeletes(statementId, parameters);
                 MappedStatement statement = sessions.getConfiguration().getMappedStatement(statementId);
                 try {

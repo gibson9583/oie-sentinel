@@ -15,12 +15,14 @@ import com.fasterxml.jackson.databind.JsonNode;
 
 import org.openintegrationengine.plugins.sentinel.server.alert.ActionDispatcher;
 import org.openintegrationengine.plugins.sentinel.server.alert.AlertPayload;
+import org.openintegrationengine.plugins.sentinel.server.alert.MatchedLines;
 import org.openintegrationengine.plugins.sentinel.server.db.AlertEventRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.AlertLifecycleTransaction;
 import org.openintegrationengine.plugins.sentinel.server.db.LeaseFence;
 import org.openintegrationengine.plugins.sentinel.server.db.TriggerStateRepository;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.EvaluationOutcome;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.LogEventsEvaluator;
+import org.openintegrationengine.plugins.sentinel.server.evaluate.LogLateCounts;
 import org.openintegrationengine.plugins.sentinel.server.log.LogEventsConfig;
 import org.openintegrationengine.plugins.sentinel.server.log.LogNotifications;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
@@ -190,7 +192,8 @@ final class LogMonitorEvaluation {
                 }
                 breaches = state.getConsecutiveBreachCount() + 1;
                 if (breaches >= Math.max(1, monitor.getMinConsecutiveBreaches())) {
-                    fired = LogNotifications.notification(monitor, outcome.getMessage(), outcome.getValueJson(), now);
+                    fired = LogNotifications.notification(monitor, outcome.getMessage(),
+                            LogLateCounts.alertDetails(outcome.getValueJson()), now);
                     fired.setSuppressed(NotificationSuppression.isSuppressed(monitor, ProblemSubject.server(), now));
                     AlertEventRepository.insertAlertEvent(fired);
                     next = TriggerStatus.PROBLEM;
@@ -212,7 +215,7 @@ final class LogMonitorEvaluation {
         state.setState(next);
         state.setConsecutiveBreachCount(breaches);
         state.setLastEvaluatedTime(now);
-        state.setLastValueJson(outcome.getValueJson());
+        state.setLastValueJson(MatchedLines.strip(outcome.getValueJson()));
         if (isNew) {
             TriggerStateRepository.insertTriggerState(state);
         } else {
@@ -279,7 +282,8 @@ final class LogMonitorEvaluation {
     /** While the condition holds, the open Log problem takes the latest evaluation. */
     static void addTo(Monitor monitor, TriggerState state, EvaluationOutcome outcome) {
         if (openLogProblem(monitor, state) != null && outcome.getValueJson() != null) {
-            AlertEventRepository.updateAlertEventDetails(state.getOpenAlertEventId(), outcome.getValueJson());
+            AlertEventRepository.updateAlertEventDetails(state.getOpenAlertEventId(),
+                    LogLateCounts.alertDetails(outcome.getValueJson()));
         }
     }
 

@@ -243,7 +243,8 @@ final class LogWindowCount {
             if (!everyNodeWriting) {
                 return false;
             }
-            for (LogWindowNodeCounts node : nodes) {
+            for (int i = 0; i < nodes.size(); i++) {
+                LogWindowNodeCounts node = nodes.get(i);
                 for (int k = 0; k < node.spans(); k++) {
                     boolean overlaps = node.spanFrom(k) <= end - 1 && node.spanTo(k) >= end - length;
                     boolean holds = node.spanFrom(k) >= end - length && node.spanTo(k) <= end - 1;
@@ -303,8 +304,8 @@ final class LogWindowCount {
          */
         long linesBetween(long from, long to) {
             long lines = 0;
-            for (LogWindowNodeCounts node : nodes) {
-                lines += node.linesBetween(from, to);
+            for (int i = 0; i < nodes.size(); i++) {
+                lines += nodes.get(i).linesBetween(from, to);
             }
             return lines;
         }

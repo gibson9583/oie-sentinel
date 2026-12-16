@@ -124,7 +124,7 @@ public final class MatchedLines {
     }
 
     /** @return the value JSON without its matches, unchanged when it has none or is not an object */
-    static String strip(String valueJson) {
+    public static String strip(String valueJson) {
         if (valueJson == null || !valueJson.contains("\"" + KEY + "\"")) {
             return valueJson;
         }

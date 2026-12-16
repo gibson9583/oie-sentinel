@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import { load, nodes, deep, textOf, renderHtml } from './harness.mjs';
 
 const problems = await load('web/pages/problems.jsx', 'export { platform, buildColumns, ProblemDetailPane };'
-    + "\nexport { MatchesPanel, matchDetailsOf, matchedLinesHint } from './matches-panel.jsx';");
+    + "\nexport { MatchesPanel, matchDetailsOf, matchedLinesHint } from './matches-panel.jsx';"
+    + "\nexport { fmtTime } from '../ui.jsx';");
 const dashboard = await load('web/pages/dashboard.jsx', 'export { platform, ProblemInline };');
 
 const HOSTILE = '<img src=x onerror="alert(1)"><b>bold</b> & more';
@@ -68,6 +69,24 @@ test('after a late check, the Matches panel names the part judged and the lines 
     assert.match(untimed, /3,?700 of them from a count row that kept only its total, so when they were logged isn't known/);
     assert.doesNotMatch(textOf(problems.MatchesPanel({ details })), /Since the previous check/,
         'an on-time check has no such row');
+});
+
+test('a historical breach names its deciding window even with zero or one new windows', () => {
+    const replay = {
+        ...details, windowStart: '2026-11-21T11:45:00Z', windowEnd: '2026-11-21T11:50:00Z',
+        lateBreach: true, spanStart: '2026-11-21T11:59:49Z', judgedThrough: '2026-11-21T11:59:50Z', spanCount: 0,
+    };
+    const interval = `in the 300 seconds from ${problems.fmtTime(replay.windowStart)} to ${problems.fmtTime(replay.windowEnd)}`;
+    for (const windows of [0, 1]) {
+        for (const notification of [false, true]) {
+            const shown = textOf(problems.MatchesPanel({ details: { ...replay, windows }, notification }));
+            assert.ok(shown.includes(interval), shown);
+            assert.doesNotMatch(shown, /in the last|Since the previous check/);
+        }
+    }
+    const ordinary = textOf(problems.MatchesPanel({ details: { ...replay, windows: 1, lateBreach: false } }));
+    assert.match(ordinary, /in the last 300 seconds/);
+    assert.doesNotMatch(ordinary, /Since the previous check/);
 });
 
 test('the Matches panel never says the option is off when it cannot know', () => {

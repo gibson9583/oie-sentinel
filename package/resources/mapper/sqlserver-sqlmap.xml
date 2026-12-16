@@ -859,6 +859,7 @@
     </insert>
 
     <resultMap id="matchCountResult" type="map">
+        <result property="id" column="id" />
         <result property="node_id" column="node_id" />
         <result property="sample_time" column="sample_time" javaType="java.sql.Timestamp" />
         <result property="match_count" column="match_count" />
@@ -870,10 +871,13 @@
          them one by one, oldest first per node, to count a window to the second and to see whether
          each node covered it; the matched lines are not read. -->
     <select id="listMatchSampleCounts" parameterType="map" resultMap="matchCountResult">
-        SELECT node_id, sample_time, match_count, second_counts, complete
+        SELECT id, node_id, sample_time, match_count, second_counts, complete
         FROM sentinel_match_sample
         WHERE monitor_id = #{monitorId} AND channel_id IS NULL
             AND sample_time &gt;= #{from} AND sample_time &lt;= #{to}
+        <if test="nodeId != null">
+            AND node_id = #{nodeId} AND id &gt; #{after} AND match_count &gt; 0
+        </if>
         ORDER BY node_id, sample_time, id
     </select>
 

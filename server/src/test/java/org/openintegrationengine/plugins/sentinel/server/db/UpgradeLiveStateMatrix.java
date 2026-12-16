@@ -305,7 +305,9 @@ final class UpgradeLiveStateMatrix {
                 int monitor = AlertEventRepository.getAlertEvent(ids.get(ESCALATING)).getMonitorId();
                 List<MatchSample> counted = MatchSampleRepository.listCountRows(monitor,
                         COUNTED.minusSeconds(1), COUNTED.plusSeconds(1));
-                assertEquals(List.of(new MatchSample(null, "matrix-live-node", monitor, null, COUNTED, 2, null,
+                assertEquals(1, counted.size(), label);
+                assertNotNull(counted.get(0).id(), label);
+                assertEquals(List.of(new MatchSample(counted.get(0).id(), "matrix-live-node", monitor, null, COUNTED, 2, null,
                         true, schemaVersion >= 15 ? SECONDS : null)), counted,
                         label + " the count row through the repository");
             }

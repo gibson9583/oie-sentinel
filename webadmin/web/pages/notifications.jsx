@@ -184,7 +184,7 @@ function NotificationDetail({ item, label, onBack }) {
                 <div className="sn-hint" style={{ marginBottom: 8 }}>
                     <span className="text-err">Could not load the notification.</span> {detail.error}{' '}
                     <button className="btn btn-sm" aria-label="Retry loading the notification"
-                        onClick={detail.reload}>Retry</button>
+                        onClick={detail.refresh}>Retry</button>
                 </div>
             ) : null}
             <NotificationBody event={ev} detail={detail.data} label={label} matchesNote={matchesNote} />
@@ -198,7 +198,8 @@ export function NotificationsPage() {
     const [selected, setSelected] = React.useState(null);
     const params = notificationParams(filters, page);
     const requested = JSON.stringify(params);
-    const list = useApi(() => getNotifications(params).then((result) => ({ requested, result })), [filters, page]);
+    const list = useApi(() => getNotifications(params).then((result) => ({ requested, result })), [filters, page],
+        { discardDataOnError: true });
     const monitorsApi = useApi(listMonitors, []);
     const channelsApi = useApi(getCoreChannels, []);
 
@@ -212,9 +213,16 @@ export function NotificationsPage() {
     /* Rows only from the answer for the current filters and page: a change
        that is pending or failed must not leave the previous rows to click
        under the new filter. A refresh of the same filters keeps them. */
-    const answer = !list.error && list.data && list.data.requested === requested ? list.data.result : null;
-    const items = answer && Array.isArray(answer.items) ? answer.items : [];
-    const total = answer && typeof answer.total === 'number' ? answer.total : items.length;
+    const response = !list.error && list.data && list.data.requested === requested ? list.data.result : null;
+    const rows = response && Array.isArray(response.items) ? response.items : [];
+    const total = response && typeof response.total === 'number' ? response.total : rows.length;
+    const lastPage = Math.max(0, Math.ceil(total / PAGE_SIZE) - 1);
+    const outOfRange = !!response && page > lastPage;
+    React.useEffect(() => {
+        if (outOfRange) setPage((current) => current === page ? lastPage : current);
+    }, [outOfRange, page, lastPage]);
+    const answer = outOfRange ? null : response;
+    const items = answer ? rows : [];
     const set = (key, value) => { setFilters((f) => ({ ...f, [key]: value })); setPage(0); };
 
     return (

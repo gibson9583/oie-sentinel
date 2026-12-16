@@ -22,17 +22,23 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 
 import com.fasterxml.jackson.databind.JsonNode;
 
 import org.openintegrationengine.plugins.sentinel.server.db.MatchSample;
 import org.openintegrationengine.plugins.sentinel.server.db.MatchSampleRepository;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository;
 import org.openintegrationengine.plugins.sentinel.server.log.LogMatchTestDatabase;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
 import org.openintegrationengine.plugins.sentinel.server.service.SettingsService;
@@ -139,7 +145,7 @@ class LogEventsEvaluatorTest {
         List<String> keys = new ArrayList<>();
         value.fieldNames().forEachRemaining(keys::add);
         assertEquals(List.of("condition", "count", "threshold", "windowSeconds", "windowStart", "windowEnd",
-                "judgedThrough", "windows", "spanStart", "spanCount", "perNode", "lastBreach", "verdict"), keys,
+                "judgedThrough", "windows", "spanStart", "spanCount", "perNode", "lastBreach", "verdict", "countRowsThrough"), keys,
                 "matches appear only when the monitor includes them");
         assertEquals(1, value.get("windows").asLong(), "without a previous evaluation, the newest window alone");
         assertEquals(NOW.minusSeconds(310).toString(), value.get("windowStart").asText(), "300 seconds before the end");
@@ -208,6 +214,150 @@ class LogEventsEvaluatorTest {
         Monitor unwatched = database.logMonitor("unwatched", config);
         rows(unwatched, row("node-a", NOW.minusSeconds(10), 0));
         assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA, result(unwatched));
+    }
+
+    @Test
+    void aLiveCollectorWithOnlyPreSaveRowsLeavesTheWindowIncomplete() {
+        Monitor monitor = database.logMonitor("heartbeat", "{\"condition\":\"AT_MOST\",\"threshold\":0}");
+        Instant saved = START.minusSeconds(30);
+        monitor.setUpdatedTime(saved);
+        rows(monitor, every("node-a", saved, NOW, 30));
+        rows(monitor, row("node-b", saved.minusSeconds(1), 0));
+        assertTrue(NodeLeaseRepository.refreshNodePresence("sentinel-presence-node-a", "node-a", 90, Map.of(),
+                () -> true));
+        assertEquals(EvaluationOutcome.Result.BREACH, result(monitor));
+
+        assertTrue(NodeLeaseRepository.refreshNodePresence("sentinel-presence-node-b", "node-b", 90, Map.of(),
+                () -> true));
+        assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA, result(monitor));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"AT_LEAST, OK, BREACH", "AT_MOST, BREACH, OK"})
+    void anUnreadablePresenceRegistryLeavesOnlyTheVerifiedCountsAsEvidence(String condition,
+            EvaluationOutcome.Result quiet, EvaluationOutcome.Result exceeded) throws Exception {
+        Monitor monitor = database.logMonitor("heartbeat", "{\"condition\":\"" + condition + "\",\"threshold\":1}");
+        rows(monitor, every("node-a", START, NOW, 30));
+        assertEquals(quiet, result(monitor));
+
+        try (var connection = database.connection(); var sql = connection.createStatement()) {
+            sql.executeUpdate("RENAME TABLE sentinel_node_lease TO unavailable_node_lease");
+        }
+        assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA, result(monitor));
+        rows(monitor, row("node-a", NOW.minusSeconds(1), 2));
+        assertEquals(exceeded, result(monitor));
+    }
+
+    @Test
+    void aBackloggedRowOutsideTheNormalReadCanProveAPreviouslyJudgedWindow() throws Exception {
+        Monitor monitor = database.logMonitor("errors", "{\"threshold\":2}");
+        for (String node : List.of("node-a", "node-b")) {
+            assertTrue(NodeLeaseRepository.refreshNodePresence("sentinel-presence-" + node, node, 90, Map.of(),
+                    () -> true));
+        }
+        Instant old = NOW.minusSeconds(600);
+        rows(monitor, row("node-a", old, 1), row("node-a", NOW.minusSeconds(500), 0), row("node-a", NOW, 0));
+        TriggerState prior = new TriggerState();
+        prior.setLastValueJson(LogEventsEvaluator.evaluate(monitor, NOW.minusSeconds(500)).getValueJson());
+        prior.setLastValueJson(LogEventsEvaluator.evaluate(monitor, NOW, SettingsService.get(), prior).getValueJson());
+
+        // The backlog kept the row's sample time 500 seconds behind the clock. The normal range starts
+        // about 420 seconds back, so the read for the missing writer must find the newly written row.
+        Instant now = NOW.plusSeconds(1);
+        rows(monitor, new MatchSample(null, "node-b", 0, null, NOW.minusSeconds(500), 1, null, true,
+                "{\"" + old.minusSeconds(1).getEpochSecond() + "\":1,\"written\":" + now.toEpochMilli() + "}"));
+        EvaluationOutcome replay = LogEventsEvaluator.evaluate(monitor, now, SettingsService.get(), prior);
+        assertEquals(EvaluationOutcome.Result.BREACH, replay.getResult(), replay.getValueJson());
+        JsonNode details = value(replay);
+        assertEquals(2, details.path("count").asInt());
+        assertEquals(1, details.path("perNode").path("node-a").asInt());
+        assertEquals(1, details.path("perNode").path("node-b").asInt());
+        assertEquals(NOW.toString(), details.path("judgedThrough").asText());
+        assertEquals(0, details.path("spanCount").asInt());
+        assertTrue(details.path("lateBreach").asBoolean());
+        assertFalse(LogEventsEvaluator.judgedNothing(replay));
+
+        prior.setLastValueJson(replay.getValueJson());
+        assertTrue(LogEventsEvaluator.judgedNothing(LogEventsEvaluator.evaluate(monitor, now.plusSeconds(1),
+                SettingsService.get(), prior)), "the saved row positions survive a retry with the same window end");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aCaughtUpWriterCannotHideAnEarlierBackloggedCount(boolean previouslySeen) throws Exception {
+        Monitor monitor = database.logMonitor("errors", "{\"threshold\":2}");
+        for (String node : List.of("node-a", "node-b")) {
+            assertTrue(NodeLeaseRepository.refreshNodePresence("sentinel-presence-" + node, node, 90, Map.of(),
+                    () -> true));
+        }
+        Instant old = NOW.minusSeconds(600);
+        rows(monitor, row("node-a", old, 1), row("node-a", NOW.minusSeconds(500), 0), row("node-a", NOW, 0));
+        if (previouslySeen) {
+            rows(monitor, row("node-b", NOW.minusSeconds(530), 0));
+        }
+        TriggerState prior = new TriggerState();
+        prior.setLastValueJson(LogEventsEvaluator.evaluate(monitor, NOW.minusSeconds(500)).getValueJson());
+        prior.setLastValueJson(LogEventsEvaluator.evaluate(monitor, NOW, SettingsService.get(), prior).getValueJson());
+
+        Instant now = NOW.plusSeconds(1);
+        MatchSample stalled = new MatchSample(null, "node-b", 0, null, NOW.minusSeconds(500), 1, null, true,
+                "{\"" + old.minusSeconds(1).getEpochSecond() + "\":1,\"written\":" + NOW.toEpochMilli() + "}");
+        // The positive row at the inclusive read boundary must be counted once even if both reads return it.
+        rows(monitor, stalled, row("node-b", NOW.minusSeconds(421), 1), row("node-b", NOW, 0));
+        EvaluationOutcome replay = LogEventsEvaluator.evaluate(monitor, now, SettingsService.get(), prior);
+        assertEquals(EvaluationOutcome.Result.BREACH, replay.getResult(), replay.getValueJson());
+        JsonNode details = value(replay);
+        assertEquals(3, details.path("count").asInt());
+        assertEquals(1, details.path("perNode").path("node-a").asInt());
+        assertEquals(2, details.path("perNode").path("node-b").asInt());
+        assertTrue(details.path("lateBreach").asBoolean());
+        assertEquals(0, details.path("windows").asInt());
+        assertEquals(0, details.path("spanCount").asInt());
+
+        prior.setLastValueJson(replay.getValueJson());
+        assertTrue(LogEventsEvaluator.judgedNothing(LogEventsEvaluator.evaluate(monitor, now.plusSeconds(1),
+                SettingsService.get(), prior)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aDepartedWriterCanProveABreachWithItsFinalBackloggedRow(boolean previouslyWrote) throws Exception {
+        Monitor monitor = database.logMonitor("errors", "{\"threshold\":2}");
+        for (String node : List.of("node-a", "node-b")) {
+            assertTrue(NodeLeaseRepository.refreshNodePresence("sentinel-presence-" + node, node, 90, Map.of(),
+                    () -> true));
+        }
+        Instant old = NOW.minusSeconds(600);
+        rows(monitor, row("node-a", old, 1), row("node-a", NOW.minusSeconds(500), 0), row("node-a", NOW, 0));
+        if (previouslyWrote) {
+            rows(monitor, row("node-b", NOW.minusSeconds(530), 0));
+        }
+        TriggerState prior = new TriggerState();
+        prior.setLastValueJson(LogEventsEvaluator.evaluate(monitor, NOW.minusSeconds(500)).getValueJson());
+        EvaluationOutcome before = LogEventsEvaluator.evaluate(monitor, NOW, SettingsService.get(), prior);
+        prior.setLastValueJson(before.getValueJson());
+        assertEquals(previouslyWrote, value(before).path("countRowsThrough").path("node-b").path(0).asLong(-1) > 0);
+        assertTrue(value(before).path("countRowsThrough").has("node-b"));
+
+        Instant stopped = NOW.plusSeconds(1);
+        rows(monitor, new MatchSample(null, "node-b", 0, null, NOW.minusSeconds(500), 1, null, false,
+                "{\"" + old.minusSeconds(1).getEpochSecond() + "\":1,\"written\":" + stopped.toEpochMilli() + "}"));
+        String lease = "sentinel-presence-node-b";
+        assertTrue(NodeLeaseRepository.releaseNodeLease(lease, "node-b", NodeLeaseRepository.getNodeLease(lease).getLeaseEpoch()));
+        assertEquals(Set.of("node-a"), NodeLeaseRepository.listActiveSentinelNodeIds());
+
+        EvaluationOutcome replay = LogEventsEvaluator.evaluate(monitor, stopped, SettingsService.get(), prior);
+        assertEquals(EvaluationOutcome.Result.BREACH, replay.getResult(), replay.getValueJson());
+        JsonNode details = value(replay);
+        assertEquals(2, details.path("count").asInt());
+        assertEquals(1, details.path("perNode").path("node-a").asInt());
+        assertEquals(1, details.path("perNode").path("node-b").asInt());
+        assertTrue(details.path("lateBreach").asBoolean());
+        assertEquals(0, details.path("spanCount").asInt());
+
+        prior.setLastValueJson(replay.getValueJson());
+        assertTrue(LogEventsEvaluator.judgedNothing(LogEventsEvaluator.evaluate(monitor, stopped.plusSeconds(1),
+                SettingsService.get(), prior)));
     }
 
     @Test

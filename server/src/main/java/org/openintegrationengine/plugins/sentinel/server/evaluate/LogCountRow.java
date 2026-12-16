@@ -22,9 +22,9 @@ import org.openintegrationengine.plugins.sentinel.server.log.LogMatchFlushJob;
  * node's counts), its {@code until} and its {@code written}. The keys
  * {@code until} and {@code written} are not seconds.
  */
-record LogCountRow(boolean hasSeconds, Long until, Long written) {
+record LogCountRow(boolean hasSeconds, Long until, Long written, long firstSecond) {
 
-    private static final LogCountRow NONE = new LogCountRow(false, null, null);
+    private static final LogCountRow NONE = new LogCountRow(false, null, null, Long.MAX_VALUE);
 
     /**
      * Reads count rows' JSON without Jackson's shared table of field names.
@@ -75,6 +75,7 @@ record LogCountRow(boolean hasSeconds, Long until, Long written) {
         int mark = node == null ? 0 : node.size();
         long total = 0L;
         boolean seconds = true;
+        long firstSecond = Long.MAX_VALUE;
         for (Iterator<Map.Entry<String, JsonNode>> fields = stored.fields(); fields.hasNext(); ) {
             Map.Entry<String, JsonNode> field = fields.next();
             if (LogMatchFlushJob.UNTIL.equals(field.getKey()) || LogMatchFlushJob.WRITTEN.equals(field.getKey())) {
@@ -89,15 +90,20 @@ record LogCountRow(boolean hasSeconds, Long until, Long written) {
             }
             long matches = field.getValue().asLong();
             total += matches;
-            if (node != null && second >= from && second < to) {
-                node.add(second, matches);
+            if (second >= from && second < to) {
+                if (matches > 0) {
+                    firstSecond = Math.min(firstSecond, second);
+                }
+                if (node != null) {
+                    node.add(second, matches);
+                }
             }
         }
         seconds &= total == row.matchCount();
         if (!seconds && node != null) {
             node.truncate(mark);
         }
-        return new LogCountRow(seconds, until, written);
+        return new LogCountRow(seconds, until, written, seconds ? firstSecond : Long.MAX_VALUE);
     }
 
     private static Long longValue(JsonNode value) {

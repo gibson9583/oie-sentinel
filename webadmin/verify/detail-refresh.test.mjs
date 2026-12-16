@@ -68,31 +68,52 @@ async function failedRefresh(mod, component, props, ev) {
         await settle();
         const failed = view.render(props);
         assert.equal(h.detailReads(), reads + 1, 'the poll read the detail again');
+        let deliver;
+        mod.platform.api.get = () => new Promise((resolve) => { deliver = resolve; });
+        failed.find((n) => n?.type === 'button' && textOf(n) === 'Retry').props.onClick();
+        view.render(props);
+        await settle();
+        assert.equal(typeof deliver, 'function');
+        const pending = view.render(props);
+
+        const freshDetails = JSON.parse(ev.detailsJson);
+        freshDetails.matches[0].message = 'A fresh match';
+        deliver(detail({ ...ev, detailsJson: JSON.stringify(freshDetails) }));
+        await settle();
+        const recovered = textOf(view.render(props));
+        assert.match(recovered, /A fresh match/);
+        assert.doesNotMatch(recovered, /HTTP 403 Forbidden/);
+        assert.equal(recovered.includes(LINE), false);
         view.unmount();
         assert.equal(h.polls().length, 0, 'the poll stops on unmount');
-        return { loaded, failed };
+        return { failed, pending };
     } finally {
+        view.unmount();
         h.restore();
     }
 }
 
 test('the Dashboard inline detail re-reads on a poll and drops the matched lines when the re-read fails', async () => {
-    const { failed } = await failedRefresh(dashboard, dashboard.ProblemInline,
+    const { failed, pending } = await failedRefresh(dashboard, dashboard.ProblemInline,
         { problem: event(), channelNameOf: () => '?', onBack: () => {} }, event());
-    const shown = textOf(failed);
-    assert.equal(shown.includes(LINE), false, shown);
-    assert.ok(shown.includes(PROBLEM_HINT), shown);
-    assert.ok(shown.includes('HTTP 403 Forbidden'), shown);
+    for (const view of [failed, pending]) {
+        const shown = textOf(view);
+        assert.equal(shown.includes(LINE), false, shown);
+        assert.ok(shown.includes(PROBLEM_HINT), shown);
+        assert.ok(shown.includes('HTTP 403 Forbidden'), shown);
+    }
 });
 
 test('the Notifications detail re-reads on a poll and drops the matched lines when the re-read fails', async () => {
     const note = event({ id: 31, kind: 'NOTIFICATION', status: 'RESOLVED' });
-    const { failed } = await failedRefresh(notifications, notifications.NotificationDetail,
+    const { failed, pending } = await failedRefresh(notifications, notifications.NotificationDetail,
         { item: note, label: 'Log', onBack: () => {} }, note);
-    const shown = textOf(failed);
-    assert.equal(shown.includes(LINE), false, shown);
-    assert.ok(shown.includes(NOTE_HINT), shown);
-    assert.ok(shown.includes('HTTP 403 Forbidden'), shown);
+    for (const view of [failed, pending]) {
+        const shown = textOf(view);
+        assert.equal(shown.includes(LINE), false, shown);
+        assert.ok(shown.includes(NOTE_HINT), shown);
+        assert.ok(shown.includes('HTTP 403 Forbidden'), shown);
+    }
 });
 
 test('a poll stops reading when the view is not the Sentinel view', async () => {

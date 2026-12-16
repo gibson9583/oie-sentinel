@@ -8,9 +8,11 @@ package org.openintegrationengine.plugins.sentinel.server.evaluate;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.PrimitiveIterator;
+import java.util.Set;
 import java.util.function.Predicate;
 
 import org.slf4j.Logger;
@@ -22,6 +24,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import org.openintegrationengine.plugins.sentinel.server.db.MatchSample;
 import org.openintegrationengine.plugins.sentinel.server.db.MatchSampleRepository;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository;
 import org.openintegrationengine.plugins.sentinel.server.log.LogEventsConfig;
 import org.openintegrationengine.plugins.sentinel.server.log.LogMatchCounter;
 import org.openintegrationengine.plugins.sentinel.server.service.SettingsService;
@@ -46,14 +49,18 @@ import org.openintegrationengine.plugins.sentinel.shared.model.TriggerState;
  * included, so no line and no quiet stretch is missed and a threshold keeps
  * its meaning. When nothing new is covered, nothing is judged (see {@link
  * #judgedNothing}), and the trigger counts no breach or OK. Catch-up never
- * reaches further back than the sample retention.</p>
+ * reaches further back than the sample retention. When delayed rows add
+ * exact counts to historical windows, those windows can prove a new positive
+ * breach. Per-writer row ids are kept with the cursor for comparison and
+ * survive a leader change.</p>
  *
  * <p>One verdict comes from all the windows judged (see {@link #decide}).
  * Only lines whose own second is in a window count in it, including lines in
  * a row written late. A row that kept only its line count counts in a window
  * only when the window holds all the time its lines can be in (see {@link
  * LogWindowCount}). A window is <b>complete</b> when {@link
- * LogWindowCount} says so. A count is positive evidence however incomplete
+ * LogWindowCount} says so and every node with a live Sentinel presence lease
+ * has count rows in the evaluation. A count is positive evidence however incomplete
  * the rows: "at least N" breaches on it, and "at most N" is false once every
  * window's count exceeds N. Declaring "at least N" false (which clears a
  * problem) or "at most N" true needs complete windows; otherwise the verdict
@@ -146,40 +153,54 @@ public final class LogEventsEvaluator {
         Long since = previous != null ? previous : saved != null ? Long.valueOf(first) : null;
         long base = since != null ? Math.min(since, newestLast) : newestLast;
         base = Math.max(base, newestLast - retention);
-        Instant read = Instant.ofEpochSecond(base + 1 - length - allowance - 1);
-        List<MatchSample> rows = MatchSampleRepository.listCountRows(monitor.getId(), countedFrom(monitor, read), now);
+        Instant from = countedFrom(monitor, Instant.ofEpochSecond(base - length - allowance));
+        List<MatchSample> rows = MatchSampleRepository.listCountRows(monitor.getId(), from, now);
         Instant end = LogWindowCount.end(rows, now, collectorSeconds);
-        if (end == null) {
-            // No node is reporting, so nothing new is covered.
-            return nothingNew(config, length, previous != null ? previous : now.getEpochSecond(), saved);
+        if (end == null && previous == null) {
+            return nothingNew(config, length, now.getEpochSecond(), saved);
         }
-        long covered = end.getEpochSecond();
-        // Each window is judged once, by the evaluation that first finds its
-        // counts in: every one ending after the last judged end (or the
-        // save's second, for a monitor not yet judged), up to the newest
-        // second covered. None ends at or before the save's second, and none
-        // is older than the sample retention.
+        long covered = end == null ? previous : end.getEpochSecond();
+        // Judge every new end that the reporting nodes have reached, up to the retention limit.
         long last = previous != null ? previous : first != Long.MIN_VALUE ? first : covered - 1;
         last = Math.max(last, Math.max(first, covered - retention));
-        if (covered <= last) {
-            return nothingNew(config, length, last, saved);
-        }
+        long judged = Math.max(0, covered - last);
 
         LogEventsConfig.Condition condition = config.condition();
         int threshold = condition == LogEventsConfig.Condition.EACH ? 1 : config.threshold();
         boolean atMost = condition == LogEventsConfig.Condition.AT_MOST;
-        LogWindowCount.Windows windows = LogWindowCount.judge(rows, length, last + 1, covered,
-                first == Long.MIN_VALUE ? Long.MIN_VALUE : first, now, allowance);
-        // A trigger state from before the judged end was kept can't say what
-        // was judged, so this evaluation reaches back further and judges
-        // nothing complete.
-        Decision decision = decide(windows, atMost, threshold, !legacyPrior);
+        boolean needsActive = judged > 0 && !legacyPrior || !atMost && previous != null;
+        Set<String> active = needsActive ? activeNodes() : null;
+        LogWindowCount.Windows forward = judged == 0 ? null
+                : LogWindowCount.judge(rows, length, last + 1, covered, first, now, allowance);
+        // A legacy trigger state or an unavailable registry cannot establish completeness.
+        Decision decision = forward == null ? null : decide(forward, atMost, threshold,
+                !legacyPrior && active != null && hasRowsForActiveNodes(rows, active));
+        LogWindowCount.Windows windows = forward;
+        boolean lateBreach = false;
+        LogLateCounts late = null;
+        if (!atMost) {
+            long cutoff = now.getEpochSecond() - retention;
+            late = new LogLateCounts(prior, saved, cutoff);
+            late.observe(rows);
+            if (previous != null) {
+                LogLateCounts.Breach replay = late.find(monitor, rows, from, active, previous,
+                        length, first, cutoff, now, allowance, threshold);
+                if (replay != null && (decision == null || !Boolean.TRUE.equals(decision.breached())
+                        || replay.windows().count(replay.end()) > windows.count(decision.end()))) {
+                    windows = replay.windows();
+                    decision = new Decision(replay.end(), true);
+                    lateBreach = true;
+                }
+            }
+        }
+        if (decision == null) {
+            return nothingNew(config, length, last, saved);
+        }
         long decidingEnd = decision.end();
         long count = windows.count(decidingEnd);
         ObjectNode perNode = Json.mapper().createObjectNode();
         Map<String, Long> byNode = windows.perNode(decidingEnd);
         byNode.forEach(perNode::put);
-        long judged = covered - last;
         Instant windowStart = Instant.ofEpochSecond(decidingEnd - length);
         Instant windowEnd = Instant.ofEpochSecond(decidingEnd);
 
@@ -190,11 +211,11 @@ public final class LogEventsEvaluator {
         value.put("windowSeconds", length);
         value.put("windowStart", windowStart.toString());
         value.put("windowEnd", windowEnd.toString());
-        value.put("judgedThrough", Instant.ofEpochSecond(covered).toString());
+        value.put("judgedThrough", Instant.ofEpochSecond(Math.max(last, covered)).toString());
         value.put("windows", judged);
         value.put("spanStart", Instant.ofEpochSecond(last).toString());
-        value.put("spanCount", windows.linesNewlyCovered(last, covered));
-        long withoutSeconds = windows.linesWithoutSeconds(last, covered);
+        value.put("spanCount", forward == null ? 0 : forward.linesNewlyCovered(last, covered));
+        long withoutSeconds = forward == null ? 0 : forward.linesWithoutSeconds(last, covered);
         if (withoutSeconds > 0) {
             value.put("spanCountWithoutSeconds", withoutSeconds);
         }
@@ -208,11 +229,18 @@ public final class LogEventsEvaluator {
         }
         value.put("verdict", breached == null ? "INSUFFICIENT_DATA" : breached ? "BREACH" : "OK");
         if (config.includeMatches()) {
+            LogWindowCount.Windows decidingWindows = windows;
             value.set("matches", recentMatches(monitor.getId(), byNode, windowStart, windowEnd,
                     countedFrom(monitor, windowStart.minusSeconds(allowance)),
                     windows.rowsHoldingTheWindowEndBy(decidingEnd), now,
-                    sample -> windows.countsRow(sample.nodeId(), sample.sampleTime(), sample.matchCount(),
+                    sample -> decidingWindows.countsRow(sample.nodeId(), sample.sampleTime(), sample.matchCount(),
                             decidingEnd)));
+        }
+        if (late != null) {
+            late.write(value, active, now.getEpochSecond());
+        }
+        if (lateBreach) {
+            value.put("lateBreach", true);
         }
         String valueJson = Json.write(value);
 
@@ -224,10 +252,32 @@ public final class LogEventsEvaluator {
         }
         String bound = condition == LogEventsConfig.Condition.EACH ? ""
                 : String.format(" (%s %d)", atMost ? "at most" : "at least", threshold);
-        String within = judged == 1 ? String.format("in the last %ds", length)
+        String within = lateBreach ? String.format("in %ds ending at %s", length, windowEnd)
+                : judged == 1 ? String.format("in the last %ds", length)
                 : String.format("in %ds, within the last %ds", length, covered - last + length - 1);
         return EvaluationOutcome.breach(valueJson, String.format("%d matching log %s %s%s",
                 count, count == 1 ? "line" : "lines", within, bound));
+    }
+
+    private static Set<String> activeNodes() {
+        try {
+            return NodeLeaseRepository.listActiveSentinelNodeIds();
+        } catch (RuntimeException failure) {
+            // The repository logs the failure. The counts can still prove a threshold was reached.
+            return null;
+        }
+    }
+
+    private static boolean hasRowsForActiveNodes(List<MatchSample> rows, Set<String> active) {
+        // A live node can have no rows in this read after a save or a write outage.
+        Set<String> missing = new HashSet<>(active);
+        for (MatchSample row : rows) {
+            missing.remove(row.nodeId());
+            if (missing.isEmpty()) {
+                return true;
+            }
+        }
+        return missing.isEmpty();
     }
 
     /** The window a verdict comes from, by its end second, and the verdict: breached, not, or {@code null}. */
@@ -296,8 +346,10 @@ public final class LogEventsEvaluator {
             return false;
         }
         try {
-            JsonNode windows = Json.mapper().readTree(outcome.getValueJson()).get("windows");
-            return windows != null && windows.isNumber() && windows.asLong() == 0;
+            JsonNode value = Json.mapper().readTree(outcome.getValueJson());
+            JsonNode windows = value.get("windows");
+            return windows != null && windows.isNumber() && windows.asLong() == 0
+                    && !value.path("lateBreach").asBoolean();
         } catch (Exception unreadable) {
             return false;
         }

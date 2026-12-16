@@ -23,6 +23,7 @@ import com.mirth.connect.server.controllers.ChannelController;
 import org.openintegrationengine.plugins.sentinel.server.alert.MatchedLines;
 import org.openintegrationengine.plugins.sentinel.server.db.ActionDispatchLogRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.AlertEventRepository;
+import org.openintegrationengine.plugins.sentinel.server.db.MonitorRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.TriggerStateRepository;
 import org.openintegrationengine.plugins.sentinel.server.engine.ProblemSubject;
 import org.openintegrationengine.plugins.sentinel.shared.model.AlertEvent;
@@ -305,8 +306,7 @@ public final class ProblemService {
             throw new IllegalArgumentException("Problem " + id + " was already acknowledged or resolved");
         }
         SentinelAuditLog.problemAcknowledged(userId, event, comment);
-        MatchedLines.applyVisibleDetails(List.of(event));
-        return event;
+        return discloseMutationResult(event);
     }
 
     /**
@@ -338,8 +338,7 @@ public final class ProblemService {
             throw new IllegalArgumentException("Problem " + id + " was already resolved");
         }
         SentinelAuditLog.problemResolved(userId, event, comment);
-        MatchedLines.applyVisibleDetails(List.of(event));
-        return event;
+        return discloseMutationResult(event);
     }
 
     /**
@@ -469,6 +468,20 @@ public final class ProblemService {
     }
 
     // ========== Internals ==========
+
+    /** Current disclosure for a problem mutation that has already committed. */
+    private static AlertEvent discloseMutationResult(AlertEvent event) {
+        if (ProblemSubject.of(event).isServer()) {
+            Monitor monitor = null;
+            try {
+                monitor = MonitorRepository.getMonitor(event.getMonitorId());
+            } catch (RuntimeException unavailable) {
+                // The repository logs the failure. Return the committed result with matches hidden.
+            }
+            event.setDetailsJson(MatchedLines.visibleDetails(event, monitor));
+        }
+        return event;
+    }
 
     /**
      * Rejects comments the {@code ack_comment} VARCHAR(1024) column cannot

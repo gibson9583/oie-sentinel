@@ -27,6 +27,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.junit.jupiter.api.AfterEach;
@@ -41,10 +42,12 @@ import com.fasterxml.jackson.databind.JsonNode;
 import org.openintegrationengine.plugins.sentinel.server.alert.ActionDispatcher;
 import org.openintegrationengine.plugins.sentinel.server.alert.AlertPayload;
 import org.openintegrationengine.plugins.sentinel.server.db.AlertEventRepository;
+import org.openintegrationengine.plugins.sentinel.server.db.LeaseFence;
 import org.openintegrationengine.plugins.sentinel.server.db.MaintenanceWindowRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.MatchSample;
 import org.openintegrationengine.plugins.sentinel.server.db.MatchSampleRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.MonitorRepository;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.TriggerStateRepository;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.EvaluationOutcome;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.LogEventsEvaluator;
@@ -70,9 +73,8 @@ import org.openintegrationengine.plugins.sentinel.shared.model.WindowRepeat;
 /**
  * A Log monitor through TriggerEvaluatorJob on the real Derby schema and
  * mapper: its problems, its clear modes and its notification outcome. Only the
- * dispatcher and the engine's channel lookups are replaced. The first test
- * runs the real evaluator; the others script its verdicts, which
- * LogEventsEvaluatorTest covers.
+ * dispatcher and the engine's channel lookups are replaced. Tests use the
+ * real evaluator or script verdicts to exercise specific transitions.
  */
 class LogMonitorEvaluationTest {
 
@@ -174,6 +176,129 @@ class LogMonitorEvaluationTest {
     }
 
     @Test
+    void aLiveCollectorWithoutRecentRowsNeitherOpensAQuietProblemNorClearsAnErrorProblem() throws Exception {
+        Monitor quiet = database.logMonitor("Missing heartbeat",
+                "{\"condition\":\"AT_MOST\",\"threshold\":0,\"windowSeconds\":60}");
+        Monitor errors = database.logMonitor("Log errors", "{\"threshold\":1,\"windowSeconds\":60}");
+        for (String node : List.of("node-a", "node-b")) {
+            assertTrue(NodeLeaseRepository.refreshNodePresence("sentinel-presence-" + node, node, 90, Map.of(),
+                    () -> true));
+        }
+        for (Monitor monitor : List.of(quiet, errors)) {
+            samples(monitor, sample("node-b", NOW, 1, null));
+            List<MatchSample> covering = new ArrayList<>();
+            for (int at = -60; at <= 270; at += 30) {
+                covering.add(sample("node-a", NOW.plusSeconds(at), 0, null));
+            }
+            samples(monitor, covering.toArray(new MatchSample[0]));
+            TriggerEvaluatorJob.evaluateMonitor(monitor, NOW);
+        }
+        long errorId = logState(errors).getOpenAlertEventId();
+
+        for (long tick : List.of(181L, 241L)) {
+            TriggerEvaluatorJob.evaluateMonitor(quiet, NOW.plusSeconds(tick));
+            TriggerEvaluatorJob.evaluateMonitor(errors, NOW.plusSeconds(tick));
+        }
+        // Both evaluations now read a range that excludes node-b's only sample.
+        JsonNode quietValue = Json.mapper().readTree(logState(quiet).getLastValueJson());
+        assertEquals(1, quietValue.path("perNode").size());
+        assertEquals("INSUFFICIENT_DATA", quietValue.path("verdict").asText());
+        assertEquals(List.of(), events(quiet, AlertKind.PROBLEM));
+        assertEquals(AlertStatus.PROBLEM, AlertEventRepository.getAlertEvent(errorId).getStatus());
+
+        try (var connection = database.connection(); var sql = connection.createStatement()) {
+            assertEquals(1, sql.executeUpdate("UPDATE sentinel_node_lease SET expires_time = CURRENT_TIMESTAMP "
+                    + "WHERE lease_name = 'sentinel-presence-node-b'"));
+        }
+        assertEquals(Set.of("node-a"), NodeLeaseRepository.listActiveSentinelNodeIds());
+        TriggerEvaluatorJob.evaluateMonitor(quiet, NOW.plusSeconds(271));
+        TriggerEvaluatorJob.evaluateMonitor(errors, NOW.plusSeconds(271));
+        assertEquals(1, events(quiet, AlertKind.PROBLEM).size());
+        assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(errorId).getStatus());
+    }
+
+    @Test
+    void recoveryProvesACrossNodeBreachWithoutCountingItAgainOnRetry() throws Exception {
+        Monitor monitor = database.logMonitor("Log errors", "{\"threshold\":2,\"windowSeconds\":60,\"includeMatches\":true}");
+        for (String node : List.of("node-a", "node-b")) {
+            assertTrue(NodeLeaseRepository.refreshNodePresence("sentinel-presence-" + node, node, 90, Map.of(),
+                    () -> true));
+        }
+        Instant firstLine = NOW.minusSeconds(70);
+        Instant secondLine = NOW.minusSeconds(68);
+        samples(monitor, sample("node-b", NOW.minusSeconds(90), 0, null),
+                sample("node-a", firstLine.plusSeconds(1), 1, matches("node-a", firstLine)), sample("node-a", NOW, 0, null));
+        TriggerEvaluatorJob.evaluateMonitor(monitor, NOW.minusSeconds(61));
+        TriggerEvaluatorJob.evaluateMonitor(monitor, NOW);
+        assertEquals(List.of(), events(monitor, AlertKind.PROBLEM));
+
+        Instant recovered = NOW.plusSeconds(3);
+        samples(monitor, new MatchSample(null, "node-b", 0, null, recovered, 1, matches("node-b", secondLine), true,
+                "{\"" + secondLine.getEpochSecond() + "\":1}"));
+        TriggerEvaluatorJob.evaluateMonitor(monitor, recovered);
+        TriggerState state = logState(monitor);
+        long id = state.getOpenAlertEventId();
+        JsonNode observed = details(AlertEventRepository.getAlertEvent(id));
+        assertEquals(2, observed.path("count").asInt());
+        assertEquals(2, observed.path("matches").size());
+        assertEquals(0, observed.path("windows").asInt(), "the normal window cursor did not move");
+        assertTrue(observed.path("lateBreach").asBoolean());
+        assertFalse(observed.has("countRowsThrough"));
+        assertTrue(Json.mapper().readTree(state.getLastValueJson()).has("countRowsThrough"));
+
+        TriggerEvaluatorJob.evaluateMonitor(monitor, recovered.plusSeconds(1));
+        assertEquals(state.getLastValueJson(), logState(monitor).getLastValueJson());
+        assertEquals(1, events(monitor, AlertKind.PROBLEM).size());
+        assertEquals(1, opened.size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PROBLEM", "NOTIFICATION"})
+    void triggerStateKeepsCountsAndCursorWhileOnlySamplesAndAlertsKeepMatchedLines(String outcome) throws Exception {
+        Monitor monitor = database.logMonitor("Log errors", "{\"outcome\":\"" + outcome
+                + "\",\"threshold\":2,\"windowSeconds\":60,\"includeMatches\":true}");
+        Instant saved = NOW.minusSeconds(120);
+        monitor.setUpdatedTime(saved);
+        AlertKind kind = AlertKind.valueOf(outcome);
+        for (int at = -120; at < 0; at += 30) {
+            samples(monitor, sample("node-a", NOW.plusSeconds(at), 0, null));
+        }
+        TriggerEvaluatorJob.evaluateMonitor(monitor, NOW.minusSeconds(60));
+
+        samples(monitor, sample("node-a", NOW, 1, matches("node-a", NOW.minusSeconds(1))));
+        TriggerEvaluatorJob.evaluateMonitor(monitor, NOW);
+        TriggerState below = logState(monitor);
+        assertEquals(TriggerStatus.OK, below.getState());
+        JsonNode belowValue = Json.mapper().readTree(below.getLastValueJson());
+        assertEquals(1, belowValue.path("count").asInt());
+        assertFalse(belowValue.has("matches"));
+        assertEquals(List.of(), events(monitor, kind));
+
+        Instant lastSample = NOW.plusSeconds(30);
+        samples(monitor, sample("node-a", lastSample, 1, matches("node-a", lastSample.minusSeconds(1))));
+        TriggerEvaluatorJob.evaluateMonitor(monitor, lastSample);
+        TriggerState fired = logState(monitor);
+        assertEquals(TriggerStatus.PROBLEM, fired.getState());
+        JsonNode stateValue = Json.mapper().readTree(fired.getLastValueJson());
+        assertEquals(2, stateValue.path("count").asInt());
+        assertEquals(lastSample.toString(), stateValue.path("judgedThrough").asText());
+        assertEquals(saved.toString(), stateValue.path("savedAt").asText());
+        assertTrue(stateValue.path("countRowsThrough").has("node-a"));
+        assertFalse(stateValue.has("matches"));
+        List<AlertEvent> alerts = events(monitor, kind);
+        assertEquals(1, alerts.size());
+        assertEquals(2, details(alerts.get(0)).path("matches").size());
+        assertEquals(2, opened.get(0).getMatches().size());
+
+        Instant cutoff = lastSample.plusSeconds(1);
+        assertEquals(6, MatchSampleRepository.deleteSamplesOlderThan(cutoff, LeaseFence.unmanaged()));
+        if (kind == AlertKind.NOTIFICATION) {
+            assertEquals(1, AlertEventRepository.deleteResolvedAlertEventsOlderThan(cutoff));
+        }
+        assertEquals(stateValue, Json.mapper().readTree(logState(monitor).getLastValueJson()));
+    }
+
+    @Test
     void aManualProblemStaysOpenOnOkUntilAPersonResolvesIt() {
         Monitor monitor = database.logMonitor("Log errors", "{\"clearMode\":\"MANUAL\"}");
         evaluate(monitor, NOW, breach(NOW));
@@ -238,6 +363,45 @@ class LogMonitorEvaluationTest {
         assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(id).getStatus());
         assertEquals(1, events(monitor, AlertKind.PROBLEM).size());
         assertEquals(1, resolved.size());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"MANUAL", "TIMEOUT"})
+    void aHeldProblemKeepsRepeatAndEscalationChecksWhileTheBreachCountRebuilds(String clearMode) throws Exception {
+        database.setting("evaluator.interval.seconds", 30);
+        Monitor monitor = database.logMonitor("Log errors", "{\"clearMode\":\"" + clearMode
+                + "\",\"clearAfterSeconds\":600,\"windowSeconds\":30,\"threshold\":1}");
+        monitor.setUpdatedTime(NOW.minusSeconds(1));
+        monitor.setMinConsecutiveBreaches(4);
+        for (int tick = 0; tick <= 7; tick++) {
+            Instant time = NOW.plusSeconds(30L * tick);
+            samples(monitor, sample("node-a", time, tick >= 1 && tick <= 4 ? 1 : 0, null));
+            TriggerEvaluatorJob.evaluateMonitor(monitor, time.plusSeconds(2));
+            if (tick < 4) {
+                assertTrue(repeated.isEmpty(), "only a problem that's already open gets a repeat check");
+            }
+        }
+        TriggerState held = logState(monitor);
+        assertEquals(TriggerStatus.OK, held.getState());
+        assertEquals(0, held.getConsecutiveBreachCount());
+        long id = held.getOpenAlertEventId();
+        int passes = repeated.size();
+
+        for (int tick = 8; tick <= 11; tick++) {
+            Instant time = NOW.plusSeconds(30L * tick);
+            Instant checked = time.plusSeconds(2);
+            samples(monitor, sample("node-a", time, 1, null));
+            TriggerEvaluatorJob.evaluateMonitor(monitor, checked);
+            TriggerState state = logState(monitor);
+            assertEquals(id, state.getOpenAlertEventId());
+            assertEquals(tick - 7, state.getConsecutiveBreachCount());
+            assertEquals(tick == 11 ? TriggerStatus.PROBLEM : TriggerStatus.OK, state.getState());
+            assertEquals(++passes, repeated.size(), "the existing alert gets one check on this tick");
+            assertEquals(checked.toString(), Json.mapper().readTree(repeated.get(passes - 1).getValueJson())
+                    .path("lastBreach").asText());
+        }
+        assertEquals(1, opened.size());
+        assertEquals(1, events(monitor, AlertKind.PROBLEM).size());
     }
 
     @Test

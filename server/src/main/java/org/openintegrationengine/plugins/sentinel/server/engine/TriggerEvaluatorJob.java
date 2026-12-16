@@ -24,6 +24,7 @@ import com.mirth.connect.server.controllers.ConfigurationController;
 
 import org.openintegrationengine.plugins.sentinel.server.alert.ActionDispatcher;
 import org.openintegrationengine.plugins.sentinel.server.alert.AlertPayload;
+import org.openintegrationengine.plugins.sentinel.server.alert.MatchedLines;
 import org.openintegrationengine.plugins.sentinel.server.db.AlertEventRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.AlertLifecycleTransaction;
 import org.openintegrationengine.plugins.sentinel.server.db.LeaseFence;
@@ -35,6 +36,7 @@ import org.openintegrationengine.plugins.sentinel.server.evaluate.ChannelStateEv
 import org.openintegrationengine.plugins.sentinel.server.evaluate.ConnectionStatusEvaluator;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.ErrorRateEvaluator;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.EvaluationOutcome;
+import org.openintegrationengine.plugins.sentinel.server.evaluate.LogLateCounts;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.InactivityEvaluator;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.LowVolumeEvaluator;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.QueueDepthEvaluator;
@@ -604,7 +606,8 @@ public class TriggerEvaluatorJob implements Job {
         }
 
         state.setLastEvaluatedTime(now);
-        state.setLastValueJson(outcome.getValueJson());
+        state.setLastValueJson(subject.isServer()
+                ? MatchedLines.strip(outcome.getValueJson()) : outcome.getValueJson());
         if (isNew) {
             TriggerStateRepository.insertTriggerState(state);
         } else {
@@ -639,6 +642,10 @@ public class TriggerEvaluatorJob implements Job {
         state.setConsecutiveBreachCount(state.getConsecutiveBreachCount() + 1);
 
         if (state.getConsecutiveBreachCount() < required) {
+            if (subject.isServer()) {
+                // A retained Log problem still gets repeats and escalation while the breach count rebuilds.
+                stillOpenPass(monitor, state, afterCommit);
+            }
             return; // hysteresis still counting; no transition yet
         }
 
@@ -674,7 +681,8 @@ public class TriggerEvaluatorJob implements Job {
         event.setStatus(AlertStatus.PROBLEM);
         event.setMessage(outcome.getMessage());
         event.setOpenedTime(now);
-        event.setDetailsJson(outcome.getValueJson());
+        event.setDetailsJson(monitor.getMonitorType() == MonitorType.LOG_EVENTS
+                ? LogLateCounts.alertDetails(outcome.getValueJson()) : outcome.getValueJson());
         event.setSuppressed(suppressed);
         event.setProblemPending(true);
         AlertEventRepository.insertAlertEvent(event);

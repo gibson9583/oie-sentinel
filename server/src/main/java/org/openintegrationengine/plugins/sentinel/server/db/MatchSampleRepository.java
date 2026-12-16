@@ -71,18 +71,31 @@ public final class MatchSampleRepository {
      * retention allows. Kept simple on purpose; if that read shows up, keep a
      * running total per node instead.</p>
      *
-     * @return rows ordered by node id, then sample time, with {@code id} and
+     * @return rows ordered by node id, then sample time, with
      *         {@code samplesJson} left {@code null}; never {@code null}
      * @throws RepositoryException on persistence failure
      */
     public static List<MatchSample> listCountRows(int monitorId, Instant from, Instant to) {
+        return countRows(monitorId, from, to, null, 0);
+    }
+
+    /** Positive rows from a writer that were still unseen at its last read. */
+    public static List<MatchSample> listNewPositiveRows(int monitorId, Instant from, Instant to,
+            String nodeId, long after) {
+        return from.isAfter(to) ? List.of() : countRows(monitorId, from, to, nodeId, after);
+    }
+
+    private static List<MatchSample> countRows(int monitorId, Instant from, Instant to, String nodeId, long after) {
         try {
+            Map<String, Object> params = range(monitorId, from, to);
+            params.put("nodeId", nodeId);
+            params.put("after", after);
             List<Map<String, Object>> rows = SqlConfig.getInstance().getSqlSessionManager()
-                    .selectList(stmt("listMatchSampleCounts"), range(monitorId, from, to));
+                    .selectList(stmt("listMatchSampleCounts"), params);
             List<MatchSample> samples = new ArrayList<>(rows.size());
             for (Map<String, Object> row : rows) {
                 Object sampleTime = row.get("sample_time");
-                samples.add(new MatchSample(null, (String) row.get("node_id"), monitorId, null,
+                samples.add(new MatchSample(((Number) row.get("id")).longValue(), (String) row.get("node_id"), monitorId, null,
                         sampleTime != null ? ((Timestamp) sampleTime).toInstant() : null,
                         toLong(row.get("match_count")), null, toBoolean(row.get("complete")),
                         (String) row.get("second_counts")));

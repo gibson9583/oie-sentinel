@@ -144,7 +144,10 @@ counted second can be up to one collector interval before the evaluation, and a 
 before an evaluation is counted at a later one. Each evaluation checks every 10-minute window that
 ends after the last one it checked, up to the newest counted second, one ending at each second.
 That is one window for each second counted since the previous evaluation, however long ago that
-was, so every line counted at its own second is in a window that is checked, and no window is checked twice. "At least 5" is true
+was, so every newly counted second is in a window that is checked. If a collector writes delayed
+per-second counts, the evaluator also checks the historical windows those lines affect within the
+sample retention. An "at least" threshold can fire when the new counts prove it for the first time
+in one of those windows. "At least 5" is true
 if any of them had 5 lines, and "at most 0" is true if any of them had none and was counted in
 full. The Matches panel shows which 10 minutes decided it and how many lines were counted since
 the previous check. A count row that kept only its line count adds all of its lines to that number
@@ -160,8 +163,10 @@ gets its repeats and escalation, and one set to clear after a set time still cle
 
 A window is also incomplete until count rows cover all of it with no two rows written more than two
 collector intervals apart, and while a node's newest row was written more than two collector
-intervals ago. A row that a slow matcher held back says when it was written, so a backlog delays
-the windows but doesn't stop them being checked. An incomplete
+intervals ago. Every node with a live Sentinel presence lease must have count rows in the
+evaluation, even if it has written none since the monitor was saved. If the evaluation can't read
+the presence leases, it treats the windows as incomplete. A row that a slow matcher held back says
+when it was written, so a backlog delays the windows but doesn't stop them being checked. An incomplete
 window works as described above. So a monitor that was just saved or enabled can't fire an "at
 most" condition until it has counted for a full window.
 
@@ -242,9 +247,9 @@ in an email subject, where line breaks and other control characters become space
   dispatch-log commit can cause a duplicate on retry.
 - **Storm control**: a per-action notification ceiling over a rolling window, past which individual
   sends are held and one rollup notification names the affected channels; plus flap detection, so a
-  trigger bouncing between problem and OK notifies once and then goes quiet until it settles. Log
-  notifications follow the same storm rule as problems: one held past the ceiling is sent on its own
-  once the ceiling clears, so a recipient can get it in the rollup and again on its own afterwards.
+  trigger bouncing between problem and OK notifies once and then goes quiet until it settles. A held
+  Log notification can appear in a rollup and reach the same recipient individually after the ceiling
+  clears. **Resolved alert retention** can remove a pending Log notification before individual delivery.
 - **Escalation chains**: a problem still open after N seconds routes to a different action — a
   wider audience — with cycle and hop-count guards. Acknowledged problems never escalate.
 - Condition-based routing: severity (including `>=` thresholds), monitor type, **specific
