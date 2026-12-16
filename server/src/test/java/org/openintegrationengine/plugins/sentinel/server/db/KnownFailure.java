@@ -61,10 +61,6 @@ final class KnownFailure {
             "timestamp paging repeats the cursor's row and drops the row at the upper bound",
             failure -> failure instanceof AssertionError, true);
 
-    /** gibson9583/oie-sentinel#76: the Oracle driver's oracle.sql.TIMESTAMP is cast to java.sql.Timestamp. */
-    static final KnownFailure ORACLE_TIMESTAMP = new KnownFailure("oracle", "gibson9583/oie-sentinel#76",
-            "repository reads of a timestamp", KnownFailure::isOracleTimestampCast);
-
     /** Runs the check; see the class comment for what a failure does on the marked database. */
     void check(String database, String label, Check check) throws Exception {
         check(database, label, check, null);
@@ -128,14 +124,5 @@ final class KnownFailure {
                 return pages;
             }
         }
-    }
-
-    private static boolean isOracleTimestampCast(Throwable failure) {
-        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-            if (cause instanceof ClassCastException && String.valueOf(cause.getMessage()).contains("oracle.sql.TIMESTAMP")) {
-                return true;
-            }
-        }
-        return false;
     }
 }

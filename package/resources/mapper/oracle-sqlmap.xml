@@ -37,6 +37,8 @@
 
     <!-- ========== Result Maps ========== -->
 
+    <!-- Request JDBC timestamps explicitly. With untyped map values, ojdbc can return
+         oracle.sql.TIMESTAMP from getObject, which breaks repository reads. -->
     <resultMap id="monitorResult" type="map">
         <result property="id" column="id" />
         <result property="name" column="name" />
@@ -51,9 +53,9 @@
         <result property="suppressed_by_monitor_id" column="suppressed_by_monitor_id" />
         <result property="runbook_url" column="runbook_url" />
         <result property="created_by" column="created_by" />
-        <result property="created_time" column="created_time" />
+        <result property="created_time" column="created_time" javaType="java.sql.Timestamp" />
         <result property="updated_by" column="updated_by" />
-        <result property="updated_time" column="updated_time" />
+        <result property="updated_time" column="updated_time" javaType="java.sql.Timestamp" />
     </resultMap>
 
     <resultMap id="alertEventResult" type="map">
@@ -66,10 +68,10 @@
         <result property="severity" column="severity" />
         <result property="status" column="status" />
         <result property="message" column="message" />
-        <result property="opened_time" column="opened_time" />
-        <result property="resolved_time" column="resolved_time" />
+        <result property="opened_time" column="opened_time" javaType="java.sql.Timestamp" />
+        <result property="resolved_time" column="resolved_time" javaType="java.sql.Timestamp" />
         <result property="acknowledged_by" column="acknowledged_by" />
-        <result property="acknowledged_time" column="acknowledged_time" />
+        <result property="acknowledged_time" column="acknowledged_time" javaType="java.sql.Timestamp" />
         <result property="ack_comment" column="ack_comment" />
         <result property="details_json" column="details_json" typeHandler="org.openintegrationengine.plugins.sentinel.server.db.ClobStringTypeHandler" />
         <result property="suppressed" column="suppressed" />
@@ -87,14 +89,14 @@
         <result property="consecutive_breach_count" column="consecutive_breach_count" />
         <result property="last_value_json" column="last_value_json" typeHandler="org.openintegrationengine.plugins.sentinel.server.db.ClobStringTypeHandler" />
         <result property="open_alert_event_id" column="open_alert_event_id" />
-        <result property="last_change_time" column="last_change_time" />
-        <result property="last_evaluated_time" column="last_evaluated_time" />
+        <result property="last_change_time" column="last_change_time" javaType="java.sql.Timestamp" />
+        <result property="last_evaluated_time" column="last_evaluated_time" javaType="java.sql.Timestamp" />
     </resultMap>
 
     <resultMap id="activitySampleResult" type="map">
         <result property="id" column="id" />
         <result property="channel_id" column="channel_id" />
-        <result property="sample_time" column="sample_time" />
+        <result property="sample_time" column="sample_time" javaType="java.sql.Timestamp" />
         <result property="received_delta" column="received_delta" />
         <result property="sent_delta" column="sent_delta" />
         <result property="error_delta" column="error_delta" />
@@ -114,7 +116,7 @@
     <resultMap id="activityTrendResult" type="map">
         <result property="id" column="id" />
         <result property="channel_id" column="channel_id" />
-        <result property="hour_bucket" column="hour_bucket" />
+        <result property="hour_bucket" column="hour_bucket" javaType="java.sql.Timestamp" />
         <result property="received_sum" column="received_sum" />
         <result property="sent_sum" column="sent_sum" />
         <result property="error_sum" column="error_sum" />
@@ -129,7 +131,7 @@
         <result property="metadata_id" column="metadata_id" />
         <result property="previous_state" column="previous_state" />
         <result property="new_state" column="new_state" />
-        <result property="changed_time" column="changed_time" />
+        <result property="changed_time" column="changed_time" javaType="java.sql.Timestamp" />
         <result property="node_id" column="node_id" />
         <result property="deployment_time" column="deployment_time" javaType="java.sql.Timestamp" />
     </resultMap>
@@ -150,16 +152,16 @@
         <result property="escalate_to_action_id" column="escalate_to_action_id" />
         <result property="config_json" column="config_json" typeHandler="org.openintegrationengine.plugins.sentinel.server.db.ClobStringTypeHandler" />
         <result property="created_by" column="created_by" />
-        <result property="created_time" column="created_time" />
+        <result property="created_time" column="created_time" javaType="java.sql.Timestamp" />
         <result property="updated_by" column="updated_by" />
-        <result property="updated_time" column="updated_time" />
+        <result property="updated_time" column="updated_time" javaType="java.sql.Timestamp" />
     </resultMap>
 
     <resultMap id="actionDispatchLogResult" type="map">
         <result property="id" column="id" />
         <result property="alert_event_id" column="alert_event_id" />
         <result property="action_id" column="action_id" />
-        <result property="dispatch_time" column="dispatch_time" />
+        <result property="dispatch_time" column="dispatch_time" javaType="java.sql.Timestamp" />
         <result property="success" column="success" />
         <result property="error_message" column="error_message" />
     </resultMap>
@@ -176,11 +178,11 @@
         <result property="start_time" column="start_time" />
         <result property="end_time" column="end_time" />
         <result property="timezone" column="timezone" />
-        <result property="active_from" column="active_from" />
-        <result property="active_until" column="active_until" />
+        <result property="active_from" column="active_from" javaType="java.sql.Timestamp" />
+        <result property="active_until" column="active_until" javaType="java.sql.Timestamp" />
         <result property="enabled" column="enabled" />
         <result property="created_by" column="created_by" />
-        <result property="created_time" column="created_time" />
+        <result property="created_time" column="created_time" javaType="java.sql.Timestamp" />
     </resultMap>
 
     <!-- Aggregate shape, not a table: the three columns are the labels listMonitorHistory
@@ -198,8 +200,8 @@
     <resultMap id="nodeLeaseResult" type="map">
         <result property="lease_name" column="lease_name" />
         <result property="node_id" column="node_id" />
-        <result property="acquired_time" column="acquired_time" />
-        <result property="expires_time" column="expires_time" />
+        <result property="acquired_time" column="acquired_time" javaType="java.sql.Timestamp" />
+        <result property="expires_time" column="expires_time" javaType="java.sql.Timestamp" />
         <result property="lease_epoch" column="lease_epoch" />
     </resultMap>
 
