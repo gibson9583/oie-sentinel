@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 
@@ -29,6 +30,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 
 import org.openintegrationengine.plugins.sentinel.server.db.MatchSampleRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.MonitorRepository;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.EvaluationOutcome;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.LogEventsEvaluator;
 import org.openintegrationengine.plugins.sentinel.server.service.SettingsService;
@@ -99,9 +101,12 @@ class LogWindowSimulationTest {
     void everyWrittenLineIsInSomeWindowAndNoWindowReportsLinesMissingThatWereLogged() {
         Random random = new Random(SEED);
         try (MockedStatic<MonitorRepository> monitors = mockStatic(MonitorRepository.class);
+                MockedStatic<NodeLeaseRepository> nodes = mockStatic(NodeLeaseRepository.class);
                 MockedStatic<SettingsService> settings = mockStatic(SettingsService.class);
                 MockedStatic<LogEventAppender> appender = mockStatic(LogEventAppender.class);
                 MockedStatic<MatchSampleRepository> samples = mockStatic(MatchSampleRepository.class)) {
+            // LogWindowScenario writes every sample as node-a.
+            nodes.when(NodeLeaseRepository::listActiveSentinelNodeIds).thenReturn(Set.of("node-a"));
             monitors.when(() -> MonitorRepository.listMonitors(null, MonitorType.LOG_EVENTS, Boolean.TRUE, null))
                     .thenAnswer(call -> current.watches.stream().map(watch -> watch.monitor).toList());
             settings.when(SettingsService::readLogFlushSettings).thenAnswer(call -> current.settings);
@@ -134,6 +139,7 @@ class LogWindowSimulationTest {
                     "logged before the first flush after a restart", "nothing new", "several windows",
                     "breach reaching back over the previous end", "two monitors",
                     "one monitor saved while another counted on", "slow line counted by another monitor",
+                    "at most breach with complete coverage", "at least OK with complete coverage",
                     "long window", "a row without per-second counts held whole",
                     "a row without per-second counts partly held")) {
                 assertTrue(features.getOrDefault(feature, 0) > 0, "no case with " + feature + ": " + features);
@@ -225,6 +231,7 @@ class LogWindowSimulationTest {
             LogWindowLedger ledger = w.ledger;
             long saved = w.monitor.getUpdatedTime().toEpochMilli();
             if (w.atMost && result == EvaluationOutcome.Result.BREACH) {
+                s.features.add("at most breach with complete coverage");
                 assertTrue(ledger.logged(from, to) <= w.threshold,
                         context + ": " + ledger.logged(from, to) + " lines were logged in it");
                 // Counted in full: no line in it was lost.
@@ -237,6 +244,7 @@ class LogWindowSimulationTest {
                 String part = " lines from +" + (window[0] * 1000 - START) + " ms";
                 reached |= all >= w.threshold;
                 if (!w.atMost && result == EvaluationOutcome.Result.OK) {
+                    s.features.add("at least OK with complete coverage");
                     assertEquals(0, ledger.lost(window[0], window[1]), context + ": lines lost" + part + ". "
                             + ledger.linesIn(window[0], window[1], START) + ". " + ledger.visible(s.now, START));
                     long logged = ledger.logged(window[0], window[1]);
