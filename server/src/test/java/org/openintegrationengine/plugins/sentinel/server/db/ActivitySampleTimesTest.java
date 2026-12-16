@@ -84,8 +84,10 @@ class ActivitySampleTimesTest {
             var bound = statement.getBoundSql(params);
             String sql = bound.getSql().replaceAll("\\s+", " ").trim();
             assertTrue(sql.startsWith("SELECT DISTINCT sample_time FROM sentinel_channel_activity_sample"), vendor);
-            assertTrue(sql.contains("channel_id = ? AND sample_time >= ? AND sample_time <= ?"), vendor);
-            assertEquals(hasCursor, sql.contains("AND sample_time > ?"), vendor);
+            String boundTime = vendor.equals("sqlserver") ? "CAST(? AS DATETIME)" : "?";
+            String range = "channel_id = ? AND sample_time >= " + boundTime + " AND sample_time <= " + boundTime;
+            assertTrue(sql.contains(range + (hasCursor ? " AND sample_time > " + boundTime : "")
+                    + " ORDER BY sample_time"), sql);
             assertTrue(sql.contains("ORDER BY sample_time"), vendor);
             assertTrue(sql.endsWith(vendor.equals("mysql") || vendor.equals("postgres")
                     ? "LIMIT ?" : "OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY"), vendor);

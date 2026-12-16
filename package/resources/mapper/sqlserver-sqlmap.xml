@@ -461,11 +461,14 @@
         ORDER BY sample_time
     </select>
 
+    <!-- Microsoft JDBC sends Timestamp as datetime2. At newer compatibility levels
+         DATETIME can compare greater than its own round-tripped cursor. Match the
+         stored precision on the parameters and keep the indexed column bare. -->
     <select id="listActivitySampleTimes" parameterType="map" resultType="java.sql.Timestamp">
         SELECT DISTINCT sample_time
         FROM sentinel_channel_activity_sample
-        WHERE channel_id = #{channelId} AND sample_time &gt;= #{from} AND sample_time &lt;= #{to}
-        <if test="after != null">AND sample_time &gt; #{after}</if>
+        WHERE channel_id = #{channelId} AND sample_time &gt;= CAST(#{from} AS DATETIME) AND sample_time &lt;= CAST(#{to} AS DATETIME)
+        <if test="after != null">AND sample_time &gt; CAST(#{after} AS DATETIME)</if>
         ORDER BY sample_time
         OFFSET 0 ROWS FETCH NEXT #{limit} ROWS ONLY
     </select>
