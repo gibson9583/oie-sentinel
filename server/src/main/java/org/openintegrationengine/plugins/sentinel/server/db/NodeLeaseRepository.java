@@ -6,20 +6,25 @@
 package org.openintegrationengine.plugins.sentinel.server.db;
 
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 import org.apache.ibatis.session.SqlSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.mirth.connect.donkey.model.event.ConnectionStatusEventType;
 import com.mirth.connect.server.util.SqlConfig;
 
@@ -177,12 +182,66 @@ public final class NodeLeaseRepository {
         }
     }
 
-    /** The latest admission and the separately selected write, when they differ. */
-    public record PendingConnectorStatus(ConnectorStatusOnset pending, ConnectorStatusOnset writing) {
+    /** A merged set keeps each earliest onset and an upper bound on all represented onsets. */
+    public record PendingConnectorStatus(ConnectorStatusOnset pending, ConnectorStatusOnset writing,
+            @JsonInclude(JsonInclude.Include.NON_NULL) List<ConnectorStatusOnset> overlapping,
+            @JsonInclude(JsonInclude.Include.NON_NULL) Instant through) {
+        public PendingConnectorStatus(ConnectorStatusOnset pending, ConnectorStatusOnset writing) {
+            this(pending, writing, null, null);
+        }
+
         public PendingConnectorStatus {
-            if (pending == null && writing == null) {
-                throw new IllegalArgumentException("A pending summary needs an observation");
+            if (overlapping != null) {
+                if (pending != null || writing != null || overlapping.isEmpty()) {
+                    throw new IllegalArgumentException("Expected only overlapping observations");
+                }
+                overlapping = List.copyOf(overlapping);
+                if (through != null && through.isBefore(latest(overlapping.stream()))) {
+                    throw new IllegalArgumentException("Observation exceeds the summary bound");
+                }
+            } else if (through != null || (pending == null && writing == null)) {
+                throw new IllegalArgumentException("Expected a pending or selected observation");
             }
+        }
+
+        public Stream<ConnectorStatusOnset> onsets() {
+            return overlapping == null ? Stream.of(pending, writing).filter(Objects::nonNull) : overlapping.stream();
+        }
+
+        private static Instant latest(Stream<ConnectorStatusOnset> observations) {
+            return observations.map(ConnectorStatusOnset::changedTime).max(Instant::compareTo).orElseThrow();
+        }
+
+        private Instant upperBound() {
+            return overlapping == null ? latest(onsets()) : through;
+        }
+
+        private PendingConnectorStatus including(PendingConnectorStatus next, BooleanSupplier allowExtension) {
+            Map<String, ConnectorStatusOnset> earliest = new TreeMap<>();
+            Stream.concat(onsets(), next.onsets()).forEach(onset -> earliest.merge(onset.state(), onset,
+                    (a, b) -> a.changedTime().isBefore(b.changedTime()) ? a : b));
+            Instant previous = upperBound(), incoming = next.upperBound();
+            Instant bound = null;
+            if (previous != null && incoming != null) {
+                bound = previous.isAfter(incoming) ? previous : incoming;
+                Instant lastDistinct = latest(earliest.values().stream());
+                Instant limit = lastDistinct.plusSeconds(5);
+                if (bound.isAfter(limit)) {
+                    bound = null;
+                } else if (previous.isAfter(lastDistinct) && incoming.isAfter(previous)) {
+                    // The first repetition stays exact. For sustained churn, cover two
+                    // observed intervals (at least one writer tick) once per transaction.
+                    // An overrun loses ordering confidence without holding up the heartbeat.
+                    if (allowExtension.getAsBoolean()) {
+                        long advance = Duration.between(previous, incoming).toMillis();
+                        Instant estimate = incoming.plusMillis(Math.max(250, advance * 2));
+                        bound = estimate.isAfter(limit) ? limit : estimate;
+                    } else {
+                        bound = null;
+                    }
+                }
+            }
+            return new PendingConnectorStatus(null, null, List.copyOf(earliest.values()), bound);
         }
     }
 
@@ -243,6 +302,8 @@ public final class NodeLeaseRepository {
 
     /** One heartbeat's pending summaries, shared by its presence and health transactions only. */
     public static final class PendingPublication {
+        private record Connector(String channelId, int metadataId) { }
+        private final Set<Connector> extended = new HashSet<>();
         private final Supplier<Map<String, Map<Integer, PendingConnectorStatus>>> source;
         private final Map<String, Map<Integer, PendingConnectorStatus>> published = new HashMap<>();
 
@@ -259,13 +320,20 @@ public final class NodeLeaseRepository {
         // in each transaction: an older health lease may still be live when presence commits.
         // Completed writes are already durable; retaining their summaries until the next
         // heartbeat is conservative. Never hold the listener or writer across JDBC.
-        private boolean reconcile(SqlSession session, String nodeId) {
+        private boolean reconcile(SqlSession session, String nodeId, boolean rechecking) {
+            if (!rechecking) extended.clear();
             boolean changed = false;
             for (var channel : source.get().entrySet()) {
                 var prior = published.computeIfAbsent(channel.getKey(), ignored -> new HashMap<>());
                 for (var connector : channel.getValue().entrySet()) {
                     var status = connector.getValue();
-                    if (status.equals(prior.get(connector.getKey()))) continue;
+                    var previous = prior.get(connector.getKey());
+                    if (status.equals(previous)) continue;
+                    if (rechecking && previous != null) {
+                        status = previous.including(status,
+                                () -> extended.add(new Connector(channel.getKey(), connector.getKey())));
+                        if (status.equals(previous)) continue;
+                    }
                     int updated = session.update(stmt("updatePendingStatus"), Map.of(
                             "nodeId", nodeId, "channelId", channel.getKey(), "metadataId", connector.getKey(),
                             "pendingStatus", Json.write(status)));
@@ -330,8 +398,11 @@ public final class NodeLeaseRepository {
                 session.rollback();
                 return false;
             }
-            // Sample after the health check, which can itself overlap admissions.
-            if (observations.reconcile(session, nodeId)) {
+            // Every summary UPDATE and fence check can overlap another admission. Finish
+            // both presence and health with a sample already covered by the transaction.
+            boolean rechecking = false;
+            while (observations.reconcile(session, nodeId, rechecking)) {
+                rechecking = true;
                 requireFence(session, fence);
                 if (!stillCurrent.getAsBoolean()) {
                     session.rollback();

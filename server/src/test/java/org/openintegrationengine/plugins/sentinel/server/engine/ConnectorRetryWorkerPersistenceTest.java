@@ -31,6 +31,7 @@ import org.openintegrationengine.plugins.sentinel.server.alert.*;
 import org.openintegrationengine.plugins.sentinel.server.db.*;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.*;
 import org.openintegrationengine.plugins.sentinel.server.service.*;
+import org.openintegrationengine.plugins.sentinel.server.util.Json;
 import org.openintegrationengine.plugins.sentinel.shared.model.*;
 
 /** A heartbeat-triggered JDBC retry must not become the node's liveness clock. */
@@ -153,6 +154,35 @@ class ConnectorRetryWorkerPersistenceTest {
             assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(incident).getStatus());
         }
         dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), times(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sustainedTrafficCountsUnanimousImmediateBreachesTowardOneIncident(boolean includeReceiving) {
+        monitor.setConfigJson(includeReceiving ? "{\"alertOnStates\":[\"IDLE\",\"RECEIVING\"]}"
+                : "{\"alertOnStates\":[\"IDLE\"]}");
+        monitor.setMinConsecutiveBreaches(2);
+        String node = SentinelLeadership.nodeId();
+        SentinelLeadership.heartbeat(8200L);
+        PendingConnectorObservations.observe(row(node, "IDLE", 30), () -> true);
+        for (int tick = 0; tick < 5; tick++) {
+            PendingConnectorObservations.flush();
+            PendingConnectorObservations.observe(row(node, "RECEIVING", 20 - tick * 2), () -> true);
+            if (!includeReceiving || tick % 2 == 1) {
+                PendingConnectorObservations.observe(row(node, "IDLE", 19 - tick * 2), () -> true);
+            }
+            assertTrue(PendingConnectorObservations.isPending(CHANNEL, 0));
+            TriggerEvaluatorJob.evaluateMonitor(monitor, now.plusSeconds(tick));
+            var state = TriggerStateRepository.getTriggerState(monitor.getId(), CHANNEL, 0);
+            if (tick == 0) {
+                assertEquals(1, state.getConsecutiveBreachCount());
+                assertNull(state.getOpenAlertEventId());
+            } else {
+                assertEquals(TriggerStatus.PROBLEM, state.getState());
+                assertEquals(AlertStatus.PROBLEM, AlertEventRepository.getAlertEvent(state.getOpenAlertEventId()).getStatus());
+            }
+        }
+        dispatch.verify(() -> ActionDispatcher.onAlertOpened(any(), any()), times(1));
     }
 
     @Test
@@ -295,6 +325,131 @@ class ConnectorRetryWorkerPersistenceTest {
         awaitRetryComplete();
         SentinelLeadership.heartbeat(generation());
         assertNull(NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get(node).pendingStatus());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,2", "false,3", "true,3"})
+    void peerSeesDisconnectReplacingSafeStateDuringReconciliation(boolean expireHealth, int replaceAt) throws Exception {
+        Long incident = openIncidentWithUnevaluatedRecovery();
+        String node = SentinelLeadership.nodeId();
+        if (expireHealth) expireThisNodesLeases();
+        AtomicInteger captures = new AtomicInteger();
+        try (var admissions = mockStatic(PendingConnectorObservations.class, CALLS_REAL_METHODS);
+                var leases = mockStatic(NodeLeaseRepository.class, CALLS_REAL_METHODS)) {
+            admissions.when(() -> PendingConnectorObservations.snapshotForPresence(any())).thenAnswer(call -> {
+                // Capture 1 inserts inventory, 2 reconciles presence, 3 reconciles health
+                // when presence was unchanged. Replace the safe sample before its UPDATE.
+                int index = captures.incrementAndGet();
+                if (index == replaceAt) PendingConnectorObservations.observe(row(node, "RECEIVING", 1), () -> true);
+                Object snapshot = call.callRealMethod();
+                if (index == replaceAt) startBlockedHeartbeatWrite(row(node, "DISCONNECTED", 0));
+                return snapshot;
+            });
+            leases.when(() -> NodeLeaseRepository.refreshNodePresence(anyString(), anyString(), anyInt(),
+                    any(), any(), any())).thenAnswer(call -> {
+                Object result = call.callRealMethod();
+                if (replaceAt == 2) assertPeerRetainsIncident(incident); // prior health is still live
+                return result;
+            });
+            SentinelLeadership.heartbeat(generation());
+        }
+        assertTrue(captures.get() > replaceAt);
+        var deployment = NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get(node);
+        assertTrue(deployment.observationHealthy());
+        assertTrue(deployment.pendingStatus().contains("DISCONNECTED"));
+        assertPeerRetainsIncident(incident);
+        release.countDown();
+        awaitRetryComplete();
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {20, 350, 1000})
+    void peerRecoveryDoesNotRequireAQuietIntervalDuringReconciliation(long intervalMillis) throws Exception {
+        Long incident = openIncidentWithUnevaluatedRecovery();
+        String node = SentinelLeadership.nodeId();
+        startBlockedHeartbeatWrite(row(node, "RECEIVING", 20));
+        AtomicInteger captures = new AtomicInteger();
+        try (var admissions = mockStatic(PendingConnectorObservations.class, CALLS_REAL_METHODS)) {
+            admissions.when(() -> PendingConnectorObservations.snapshotForPresence(any())).thenAnswer(call -> {
+                int index = captures.incrementAndGet();
+                assertTrue(index <= 10, "repeated safe states must not keep the heartbeat in SQL");
+                ConnectorStatusEvent next = row(node, index % 2 == 0 ? "RECEIVING" : "IDLE", 20);
+                next.setChangedTime(now.minusSeconds(20).plusMillis(index * intervalMillis + (index % 2) * 5));
+                PendingConnectorObservations.observe(next, () -> true);
+                return call.callRealMethod();
+            });
+            SentinelLeadership.heartbeat(generation());
+        }
+        assertTrue(captures.get() <= 10);
+        var deployment = NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get(node);
+        assertTrue(deployment.observationHealthy());
+        assertTrue(deployment.pendingStatus().contains("RECEIVING"));
+        assertTrue(deployment.pendingStatus().contains("IDLE"));
+        var summary = Json.read(deployment.pendingStatus(), NodeLeaseRepository.PendingConnectorStatus.class);
+        assertNotNull(summary.through(), "ordinary jitter must not lose the ordering bound");
+        assertFalse(summary.through().isBefore(PendingConnectorObservations.pendingState(CHANNEL, 0).changedTime()));
+        evaluateAsPeer();
+        assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(incident).getStatus());
+        dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), times(1));
+        assertImmediateBreachRequiresAgreement();
+        release.countDown();
+        ownedWorker.submit(() -> { }).get(3, TimeUnit.SECONDS);
+        PendingConnectorObservations.flush();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1000,0,false", "1001,0,true", "1020,1000,false", "1021,1001,true", "1460,1440,true",
+            "8000,5000,true", "12000,5000,false"})
+    void peerRecoveryMustStrictlySupersedeAllMergedOnsets(long idleAgeMillis, long repeatAgeMillis,
+            boolean superseded) throws Exception {
+        Long incident = openIdleIncident(1);
+        String node = SentinelLeadership.nodeId();
+        AtomicInteger captures = new AtomicInteger();
+        try (var admissions = mockStatic(PendingConnectorObservations.class, CALLS_REAL_METHODS)) {
+            admissions.when(() -> PendingConnectorObservations.snapshotForPresence(any())).thenAnswer(call -> {
+                int index = captures.incrementAndGet();
+                assertTrue(index <= 8, "reconciliation must converge even after a late repetition");
+                if (index == 3) PendingConnectorObservations.observe(row(node, "RECEIVING", 20), () -> true);
+                if (index == 4) {
+                    ConnectorStatusEvent idle = row(node, "IDLE", 0);
+                    idle.setChangedTime(now.minusMillis(idleAgeMillis));
+                    if (repeatAgeMillis > 0) PendingConnectorObservations.observe(idle, () -> true);
+                    else startBlockedHeartbeatWrite(idle);
+                }
+                if (index == 5 && repeatAgeMillis > 0) {
+                    // A durable recovery supersedes both earliest onsets, but the same
+                    // alertable state has returned after that recovery.
+                    ConnectorStatusEvent receiving = row(node, "RECEIVING", 0);
+                    receiving.setChangedTime(now.minusMillis(repeatAgeMillis + 1));
+                    PendingConnectorObservations.observe(receiving, () -> true);
+                    PendingConnectorObservations.flush();
+                    ConnectorStatusEvent repeated = row(node, "IDLE", 0);
+                    repeated.setChangedTime(now.minusMillis(repeatAgeMillis));
+                    startBlockedHeartbeatWrite(repeated);
+                }
+                return call.callRealMethod();
+            });
+            SentinelLeadership.heartbeat(generation());
+        }
+        assertTrue(captures.get() >= 5 && captures.get() <= 8);
+        var deployment = NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get(node);
+        assertTrue(deployment.observationHealthy());
+        assertTrue(deployment.pendingStatus().contains("overlapping"));
+        assertPeerRetainsIncident(incident);
+        release.countDown();
+        ownedWorker.submit(() -> { }).get(3, TimeUnit.SECONDS);
+        PendingConnectorObservations.observe(row(node, "RECEIVING", 0), () -> true);
+        PendingConnectorObservations.observe(row(node, "IDLE", 0), () -> true);
+        PendingConnectorObservations.flush();
+        assertEquals(now, ConnectorStatusRepository.listLatestConnectorStatusEvents(CHANNEL).get(0).getChangedTime());
+        if (!superseded) {
+            // A one-second tie or a repetition beyond the bounded interval needs a fresh heartbeat.
+            assertPeerRetainsIncident(incident);
+            SentinelLeadership.heartbeat(generation());
+        }
+        evaluateAsPeer();
+        assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(incident).getStatus());
+        dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), times(1));
     }
 
     @Test
@@ -466,6 +621,60 @@ class ConnectorRetryWorkerPersistenceTest {
     }
 
     @Test
+    void selectedWriteAndReplacementMustBothPreserveAnImmediateBreach() throws Exception {
+        String node = SentinelLeadership.nodeId();
+        ConnectorStatusRepository.insertConnectorStatusEvent(row(node, "IDLE", 120));
+        startBlockedHeartbeatWrite(row(node, "RECEIVING", 30));
+        PendingConnectorObservations.observe(row(node, "IDLE", 20), () -> true);
+        SentinelLeadership.heartbeat(generation());
+        assertImmediateBreachRequiresAgreement();
+        release.countDown();
+        ownedWorker.submit(() -> { }).get(3, TimeUnit.SECONDS);
+        PendingConnectorObservations.flush();
+    }
+
+    private void assertImmediateBreachRequiresAgreement() {
+        // Check both an in-process read and a peer with only the heartbeat summary.
+        for (boolean peer : List.of(false, true)) {
+            try (var leadership = mockStatic(SentinelLeadership.class, CALLS_REAL_METHODS)) {
+                if (peer) leadership.when(SentinelLeadership::nodeId).thenReturn("retry-test-peer");
+                monitor.setConfigJson("{\"alertOnStates\":[\"IDLE\",\"RECEIVING\"]}");
+                assertEquals(EvaluationOutcome.Result.BREACH,
+                        ConnectionStatusEvaluator.evaluate(monitor, CHANNEL, now).get(0).outcome.getResult());
+                monitor.setConfigJson("{\"alertOnStates\":[\"IDLE\"]}");
+                assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA,
+                        ConnectionStatusEvaluator.evaluate(monitor, CHANNEL, now).get(0).outcome.getResult());
+                monitor.setConfigJson("{\"alertOnStates\":[\"IDLE\",\"RECEIVING\"],\"minDurationSeconds\":1}");
+                assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA,
+                        ConnectionStatusEvaluator.evaluate(monitor, CHANNEL, now).get(0).outcome.getResult());
+            }
+        }
+    }
+
+    @Test
+    void laterMatchingWriteCannotEraseAConflictingWriteDuringTheRead() {
+        monitor.setConfigJson("{\"alertOnStates\":[\"IDLE\"]}");
+        String node = SentinelLeadership.nodeId();
+        SentinelLeadership.heartbeat(8200L);
+        ConnectorStatusRepository.insertConnectorStatusEvent(row(node, "IDLE", 120));
+        try (var repository = mockStatic(ConnectorStatusRepository.class, CALLS_REAL_METHODS)) {
+            repository.when(() -> ConnectorStatusRepository.listLatestConnectorStatusEvents(CHANNEL)).thenAnswer(call -> {
+                Object persisted = call.callRealMethod();
+                PendingConnectorObservations.observe(row(node, "RECEIVING", 30), () -> true);
+                PendingConnectorObservations.flush();
+                PendingConnectorObservations.observe(row(node, "IDLE", 20), () -> true);
+                PendingConnectorObservations.flush();
+                assertFalse(PendingConnectorObservations.isPending(CHANNEL, 0));
+                return persisted;
+            });
+            assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA,
+                    ConnectionStatusEvaluator.evaluate(monitor, CHANNEL, now).get(0).outcome.getResult());
+        }
+        assertEquals(EvaluationOutcome.Result.BREACH,
+                ConnectionStatusEvaluator.evaluate(monitor, CHANNEL, now).get(0).outcome.getResult());
+    }
+
+    @Test
     void pendingTrafficCannotMaskAlertableStatesOrFailedWrites() {
         String node = SentinelLeadership.nodeId();
         SentinelLeadership.heartbeat(8200L);
@@ -483,6 +692,9 @@ class ConnectorRetryWorkerPersistenceTest {
                     .thenThrow(new IllegalStateException("write failed"));
             PendingConnectorObservations.flush();
         }
+        assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA,
+                ConnectionStatusEvaluator.evaluate(monitor, CHANNEL, now).get(0).outcome.getResult());
+        monitor.setConfigJson("{\"alertOnStates\":[\"IDLE\",\"RECEIVING\"]}");
         assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA,
                 ConnectionStatusEvaluator.evaluate(monitor, CHANNEL, now).get(0).outcome.getResult());
     }
@@ -608,7 +820,11 @@ class ConnectorRetryWorkerPersistenceTest {
     }
 
     private Long openIdleIncident() {
-        monitor.setConfigJson("{\"alertOnStates\":[\"IDLE\"],\"minDurationSeconds\":60}");
+        return openIdleIncident(60);
+    }
+
+    private Long openIdleIncident(int minDurationSeconds) {
+        monitor.setConfigJson("{\"alertOnStates\":[\"IDLE\"],\"minDurationSeconds\":" + minDurationSeconds + "}");
         ConnectorStatusRepository.insertConnectorStatusEvent(row(SentinelLeadership.nodeId(), "IDLE", 240));
         SentinelLeadership.heartbeat(8200L);
         TriggerEvaluatorJob.evaluateMonitor(monitor, now.minusSeconds(150));

@@ -35,8 +35,8 @@ import org.openintegrationengine.plugins.sentinel.server.engine.PendingConnector
 import org.openintegrationengine.plugins.sentinel.server.engine.SentinelLeadership;
 import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.ConnectorDeployment;
-import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.ConnectorStatusOnset;
 import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.PendingConnectorStatus;
+import org.openintegrationengine.plugins.sentinel.server.evaluate.EvaluationOutcome.Result;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
 import org.openintegrationengine.plugins.sentinel.shared.model.ConnectorStatusEvent;
 import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
@@ -65,7 +65,8 @@ import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
  * deployment marker remain unknown until a fresh state event arrives. A
  * separate observation-health lease must also be live. A pending or selected
  * write can preserve a durable OK verdict when neither state meets the breach
- * criteria. The evaluator sees its local writes directly and peer nodes'
+ * criteria, or an immediate breach when all states breach and the minimum
+ * duration is zero. The evaluator sees its local writes directly and peer nodes'
  * writes through their most recent presence snapshots.
  * Nodes running an older plugin without this lease remain unknown until
  * upgraded, rather than having their stale readings trusted.</p>
@@ -227,7 +228,7 @@ public final class ConnectionStatusEvaluator {
         JsonNode config = parseConfig(monitor.getConfigJson());
         BreachCondition condition = breachCondition(config, now);
         List<ConnectorStatusEvent> current = new ArrayList<>();
-        try (var statusRead = PendingConnectorObservations.beginStatusRead(channelId, condition::canBreachWhenPersisted)) {
+        try (var statusRead = PendingConnectorObservations.beginStatusRead(channelId, condition::pendingResult)) {
             List<ConnectorStatusEvent> persisted =
                     ConnectorStatusRepository.listLatestConnectorStatusEvents(channelId);
             for (ConnectorStatusEvent event : persisted) {
@@ -244,15 +245,16 @@ public final class ConnectionStatusEvaluator {
                         || observedAt == null || observedAt.isAfter(now)) {
                     continue;
                 }
-                boolean durableBreaching = condition.breaches(event.getNewState(), condition.durationSeconds(observedAt));
+                Result durable = condition.breaches(event.getNewState(), condition.durationSeconds(observedAt))
+                        ? Result.BREACH : Result.OK;
                 if (nodeId.equals(SentinelLeadership.nodeId())) {
                     var pending = PendingConnectorObservations.pendingState(channelId, event.getMetadataId());
-                    if (!statusRead.canUse(event, durableBreaching) || (pending != null && (pending.unhealthy()
-                            || !pending.deploymentTime().equals(event.getDeploymentTime()) || durableBreaching
-                            || condition.canBreachWhenPersisted(pending.state(), pending.changedTime())))) {
+                    if (!statusRead.canUse(event, durable) || (pending != null && (pending.unhealthy()
+                            || !pending.deploymentTime().equals(event.getDeploymentTime())
+                            || condition.pendingResult(pending.state(), pending.changedTime()) != durable))) {
                         continue;
                     }
-                } else if (!canUsePeerReading(deployment, observedAt, durableBreaching, condition)) {
+                } else if (!canUsePeerReading(deployment, observedAt, durable, condition)) {
                     continue;
                 }
                 current.add(event);
@@ -288,29 +290,23 @@ public final class ConnectionStatusEvaluator {
     }
 
     private static boolean canUsePeerReading(ConnectorDeployment deployment, Instant durableOnset,
-            boolean durableBreaching, BreachCondition condition) {
+            Result durable, BreachCondition condition) {
         if (deployment.pendingStatus() == null) return true;
         try {
             PendingConnectorStatus summary = pendingStatusReader.readValue(deployment.pendingStatus());
             if (summary == null) return false;
-            // Require strict order even if the database rounded changed_time up to seconds.
+            // Require strict ordering even when changed_time rounds up to whole seconds.
             Instant earliestDurableOnset = durableOnset.minusSeconds(1);
-            return preservesPeerReading(summary.pending(), deployment.deployedTime(), earliestDurableOnset,
-                    durableBreaching, condition)
-                    && preservesPeerReading(summary.writing(), deployment.deployedTime(), earliestDurableOnset,
-                            durableBreaching, condition);
+            return summary.onsets().allMatch(observation -> {
+                if (observation.changedTime().isBefore(deployment.deployedTime())) return false;
+                Instant through = summary.overlapping() == null ? observation.changedTime() : summary.through();
+                return (through != null && earliestDurableOnset.isAfter(through))
+                        || condition.pendingResult(observation.state(), observation.changedTime()) == durable;
+            });
         } catch (IOException invalidSummary) {
             log.debug("Invalid pending connector status in cluster presence", invalidSummary);
             return false;
         }
-    }
-
-    private static boolean preservesPeerReading(ConnectorStatusOnset observation, Instant deployment,
-            Instant earliestDurableOnset, boolean durableBreaching, BreachCondition condition) {
-        if (observation == null) return true;
-        if (observation.changedTime().isBefore(deployment)) return false;
-        return earliestDurableOnset.isAfter(observation.changedTime())
-                || (!durableBreaching && !condition.canBreachWhenPersisted(observation.state(), observation.changedTime()));
     }
 
     /** Package-visible seam for deterministic union tests; production reads through the repository. */
@@ -436,10 +432,14 @@ public final class ConnectionStatusEvaluator {
             return alertOnStates.contains(state) && durationSeconds >= minDurationSeconds;
         }
 
-        private boolean canBreachWhenPersisted(String state, Instant since) {
+        /** The durable verdict this observation can preserve, never a substitute for a durable row. */
+        private Result pendingResult(String state, Instant since) {
+            if (since == null) return Result.INSUFFICIENT_DATA;
             // Some schemas can round changed_time down to seconds. Allow a durable OK
             // only if the write also falls below the threshold at that earliest onset.
-            return since == null || breaches(state, durationSeconds(since.truncatedTo(ChronoUnit.SECONDS)));
+            if (!breaches(state, durationSeconds(since.truncatedTo(ChronoUnit.SECONDS)))) return Result.OK;
+            // A replacement can restart the duration, but cannot change an immediate breach.
+            return minDurationSeconds == 0 ? Result.BREACH : Result.INSUFFICIENT_DATA;
         }
     }
 

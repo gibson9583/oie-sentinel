@@ -13,7 +13,7 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.function.BiPredicate;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import com.mirth.connect.donkey.model.event.ConnectionStatusEventType;
 import com.mirth.connect.donkey.server.channel.Channel;
@@ -22,6 +22,7 @@ import org.openintegrationengine.plugins.sentinel.server.db.ConnectorStatusRepos
 import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.ChannelDeployment;
 import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.ConnectorStatusOnset;
 import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.PendingConnectorStatus;
+import org.openintegrationengine.plugins.sentinel.server.evaluate.EvaluationOutcome.Result;
 import org.openintegrationengine.plugins.sentinel.shared.model.ConnectorStatusEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -171,8 +172,8 @@ public final class PendingConnectorObservations {
      * Tracks writes that overlap the SQL read and the pending lookup. An
      * in-flight write can still commit after a newer admission replaces it.
      */
-    public static StatusRead beginStatusRead(String channelId, BiPredicate<String, Instant> canBreach) {
-        StatusRead read = new StatusRead(channelId, canBreach);
+    public static StatusRead beginStatusRead(String channelId, BiFunction<String, Instant, Result> classify) {
+        StatusRead read = new StatusRead(channelId, classify);
         synchronized (statusReads) {
             if (writing != null && channelId.equals(writing.getChannelId())) read.includeWrite(writing);
             statusReads.computeIfAbsent(channelId, ignored -> new HashSet<>()).add(read);
@@ -180,33 +181,35 @@ public final class PendingConnectorObservations {
         return read;
     }
 
-    private record WriteOverlap(Instant deploymentTime, boolean unsafe) { }
+    private record WriteOverlap(Instant deploymentTime, Result result) { }
 
     public static final class StatusRead implements AutoCloseable {
         private final String channelId;
-        private final BiPredicate<String, Instant> canBreach;
+        private final BiFunction<String, Instant, Result> classify;
         private final Map<Integer, WriteOverlap> overlaps = new HashMap<>();
 
-        private StatusRead(String channelId, BiPredicate<String, Instant> canBreach) {
+        private StatusRead(String channelId, BiFunction<String, Instant, Result> classify) {
             this.channelId = channelId;
-            this.canBreach = canBreach;
+            this.classify = classify;
         }
 
         private void includeWrite(ConnectorStatusEvent row) {
             int metadataId = row.getMetadataId();
             Instant deployment = row.getDeploymentTime();
             WriteOverlap prior = overlaps.get(metadataId);
-            boolean unsafe = canBreach.test(row.getNewState(), row.getChangedTime())
-                    || (prior != null && (prior.unsafe() || !deployment.equals(prior.deploymentTime())));
-            overlaps.put(metadataId, new WriteOverlap(deployment, unsafe));
+            Result result = classify.apply(row.getNewState(), row.getChangedTime());
+            // Once two writes disagree, no later write can make the entire overlap unanimous.
+            if (prior != null && (prior.result() != result || !deployment.equals(prior.deploymentTime()))) {
+                result = Result.INSUFFICIENT_DATA;
+            }
+            overlaps.put(metadataId, new WriteOverlap(deployment, result));
         }
 
         /** Call after sampling pending state so the same write cannot fall between the two reads. */
-        public boolean canUse(ConnectorStatusEvent row, boolean durableBreaching) {
+        public boolean canUse(ConnectorStatusEvent row, Result durable) {
             synchronized (statusReads) {
                 WriteOverlap overlap = overlaps.get(row.getMetadataId());
-                // An overlapping write may replace the durable state or restart its duration.
-                return overlap == null || (!durableBreaching && !overlap.unsafe()
+                return overlap == null || (overlap.result() == durable
                         && overlap.deploymentTime().equals(row.getDeploymentTime()));
             }
         }
