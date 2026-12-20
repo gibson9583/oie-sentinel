@@ -244,7 +244,8 @@ class ConnectorObservationRetryTest {
             emit(ConnectionStatusEventType.DISCONNECTED, 30);
             assertNull(CollectorState.getInstance().getConnectorState(ID, 0),
                     "returning old generation must not publish into restarted cache");
-            assertTrue(PendingConnectorObservations.isPending(ID, 0));
+            assertEquals(!redeploy, PendingConnectorObservations.isPending(ID, 0),
+                    "restart heartbeat must prune only observations from an obsolete deployment");
             PendingConnectorObservations.flush();
             assertFalse(PendingConnectorObservations.isPending(ID, 0));
             if (redeploy) {
