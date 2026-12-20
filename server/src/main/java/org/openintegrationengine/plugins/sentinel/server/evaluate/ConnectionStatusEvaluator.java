@@ -55,8 +55,8 @@ import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
  * hide the failure. Rows written before node identities existed use the
  * reserved {@code legacy} identity. Rows without the current runtime
  * deployment marker remain unknown until a fresh state event arrives. A
- * separate observation-health lease must also be live: an uncommitted
- * transition invalidates telemetry without removing deployed identities.
+ * separate observation-health lease must also be live. Fresh local transitions
+ * between two non-alerting states preserve the durable OK verdict.
  * Nodes running an older plugin without this lease remain unknown until
  * upgraded, rather than having their stale readings trusted.</p>
  *
@@ -211,6 +211,8 @@ public final class ConnectionStatusEvaluator {
         if (connectorNodes.isEmpty()) {
             return new ChannelEvaluation(evaluateStates(monitor, now, List.of()), connectorNodes.keySet());
         }
+        JsonNode config = parseConfig(monitor.getConfigJson());
+        Set<String> alertOnStates = parseAlertOnStates(config);
         Set<String> healthyNodes = NodeLeaseRepository.listHealthyObservationNodeIds();
         List<ConnectorStatusEvent> persisted =
                 ConnectorStatusRepository.listLatestConnectorStatusEvents(channelId);
@@ -223,9 +225,16 @@ public final class ConnectionStatusEvaluator {
             if (!healthyNodes.contains(nodeId)) {
                 continue; // retain its deployment below, but do not trust stale telemetry
             }
-            if (nodeId.equals(SentinelLeadership.nodeId())
-                    && PendingConnectorObservations.isPending(channelId, event.getMetadataId())) {
-                continue; // persisted state is known to precede an uncommitted transition
+            if (nodeId.equals(SentinelLeadership.nodeId())) {
+                var pending = PendingConnectorObservations.pendingState(channelId, event.getMetadataId());
+                // Busy TCP sources can have fresh work on every tick. Keep the durable
+                // reading only when neither state can breach this monitor. Even a return
+                // to the same alertable state could have restarted its duration.
+                if (pending != null && (pending.unhealthy()
+                        || !pending.deploymentTime().equals(event.getDeploymentTime())
+                        || alertOnStates.contains(event.getNewState()) || alertOnStates.contains(pending.state()))) {
+                    continue;
+                }
             }
             Instant deployment = connectorNodes.get(event.getMetadataId()).get(nodeId);
             Instant observedAt = event.getChangedTime();
@@ -265,14 +274,18 @@ public final class ConnectionStatusEvaluator {
                 }
             }
         }
-        return new ChannelEvaluation(evaluateStates(monitor, now, current), connectorNodes.keySet());
+        return new ChannelEvaluation(evaluateStates(config, alertOnStates, now, current), connectorNodes.keySet());
     }
 
     /** Package-visible seam for deterministic union tests; production reads through the repository. */
     static List<ConnectorEvaluation> evaluateStates(
             Monitor monitor, Instant now, List<ConnectorStatusEvent> latestEvents) {
         JsonNode config = parseConfig(monitor.getConfigJson());
-        Set<String> alertOnStates = parseAlertOnStates(config);
+        return evaluateStates(config, parseAlertOnStates(config), now, latestEvents);
+    }
+
+    private static List<ConnectorEvaluation> evaluateStates(
+            JsonNode config, Set<String> alertOnStates, Instant now, List<ConnectorStatusEvent> latestEvents) {
         long minDurationSeconds = Math.max(0L, config.path("minDurationSeconds").asLong(0L));
         // Trimmed and case-insensitive, matching exactly what
         // MonitorService.validateRollup accepts — if this read were stricter

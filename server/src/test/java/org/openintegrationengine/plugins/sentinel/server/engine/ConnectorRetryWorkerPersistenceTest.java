@@ -132,6 +132,50 @@ class ConnectorRetryWorkerPersistenceTest {
         assertNull(workerFailure.get());
     }
 
+    @Test
+    void sustainedTrafficResolvesDisconnectOnlyAfterDurableRecovery() {
+        Long incident = openIncident(false);
+        String node = SentinelLeadership.nodeId();
+        PendingConnectorObservations.observe(row(node, "IDLE", 30), () -> true);
+        TriggerEvaluatorJob.evaluateMonitor(monitor, now);
+        assertEquals(AlertStatus.PROBLEM, AlertEventRepository.getAlertEvent(incident).getStatus());
+
+        for (int tick = 0; tick < 5; tick++) {
+            PendingConnectorObservations.flush();
+            PendingConnectorObservations.observe(row(node, "RECEIVING", 20 - tick * 2), () -> true);
+            if (tick % 2 == 0) {
+                PendingConnectorObservations.observe(row(node, "IDLE", 19 - tick * 2), () -> true);
+            }
+            assertTrue(PendingConnectorObservations.isPending(CHANNEL, 0));
+            TriggerEvaluatorJob.evaluateMonitor(monitor, now.plusSeconds(tick + 1));
+            assertEquals(TriggerStatus.OK, TriggerStateRepository.getTriggerState(monitor.getId(), CHANNEL, 0).getState());
+            assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(incident).getStatus());
+        }
+        dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), times(1));
+    }
+
+    @Test
+    void pendingTrafficCannotMaskAlertableStatesOrFailedWrites() {
+        String node = SentinelLeadership.nodeId();
+        SentinelLeadership.heartbeat(8200L);
+        PendingConnectorObservations.observe(row(node, "IDLE", 30), () -> true);
+        PendingConnectorObservations.flush();
+        PendingConnectorObservations.observe(row(node, "RECEIVING", 20), () -> true);
+        for (String state : List.of("RECEIVING", "IDLE")) {
+            monitor.setConfigJson("{\"alertOnStates\":[\"" + state + "\"]}");
+            assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA,
+                    ConnectionStatusEvaluator.evaluate(monitor, CHANNEL, now).get(0).outcome.getResult());
+        }
+        monitor.setConfigJson("{}");
+        try (var failed = mockStatic(ConnectorStatusRepository.class)) {
+            failed.when(() -> ConnectorStatusRepository.insertConnectorStatusEvent(any()))
+                    .thenThrow(new IllegalStateException("write failed"));
+            PendingConnectorObservations.flush();
+        }
+        assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA,
+                ConnectionStatusEvaluator.evaluate(monitor, CHANNEL, now).get(0).outcome.getResult());
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void blockedHeartbeatRetryDoesNotExpireInventoryOrResolveIncident(boolean healthyPeer) throws Exception {
@@ -139,7 +183,7 @@ class ConnectorRetryWorkerPersistenceTest {
         stageAndStartBlockedRetry();
         try (MockedStatic<PendingConnectorObservations> remoteView = mockStatic(PendingConnectorObservations.class, CALLS_REAL_METHODS)) {
             // Model a peer evaluator: it cannot inspect this node's local dirty map.
-            remoteView.when(() -> PendingConnectorObservations.isPending(CHANNEL, 0)).thenReturn(false);
+            remoteView.when(() -> PendingConnectorObservations.pendingState(CHANNEL, 0)).thenReturn(null);
             for (int pass = 0; pass < 3; pass++) {
                 expireThisNodesLeases();
                 assertTimeout(Duration.ofSeconds(2), () -> SentinelLeadership.heartbeat(generation()));

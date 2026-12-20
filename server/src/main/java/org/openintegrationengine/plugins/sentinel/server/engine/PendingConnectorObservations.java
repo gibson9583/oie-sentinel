@@ -24,7 +24,11 @@ public final class PendingConnectorObservations {
     private record Identity(String channelId, int metadataId) { }
     /** The row's changedTime is the onset; observedThrough orders later callbacks. */
     record PendingObservation(ConnectorStatusEvent row, Instant observedThrough,
-                              long pendingSince, boolean failed) { }
+                              long pendingSince, boolean failed) {
+        boolean unhealthy(long now) {
+            return failed || now - pendingSince >= STALL_NANOS;
+        }
+    }
     // A normal dispatch interval should not withdraw health for every connector
     // on a busy node. A failed write or a stalled writer must still do so.
     private static final long STALL_NANOS = TimeUnit.SECONDS.toNanos(5);
@@ -108,10 +112,20 @@ public final class PendingConnectorObservations {
         return pending.containsKey(new Identity(channelId, metadataId));
     }
 
+    /** Immutable view of one admission, without exposing the writer's mutable row. */
+    public record PendingState(String state, Instant deploymentTime, boolean unhealthy) { }
+
+    public static PendingState pendingState(String channelId, int metadataId) {
+        PendingObservation observation = pending.get(new Identity(channelId, metadataId));
+        if (observation == null) return null;
+        return new PendingState(observation.row().getNewState(), observation.row().getDeploymentTime(),
+                observation.unhealthy(System.nanoTime()));
+    }
+
     static boolean hasUnhealthyObservations() {
         long now = System.nanoTime();
         for (PendingObservation observation : pending.values()) {
-            if (observation.failed() || now - observation.pendingSince() >= STALL_NANOS) return true;
+            if (observation.unhealthy(now)) return true;
         }
         return false;
     }
