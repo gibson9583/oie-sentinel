@@ -297,7 +297,7 @@ public final class NodeLeaseRepository {
                     session.insert(stmt("insertChannelPresence"), params);
                 }
             }
-        }, observations);
+        }, observations, () -> false);
     }
 
     /** One heartbeat's pending summaries, shared by its presence and health transactions only. */
@@ -305,10 +305,18 @@ public final class NodeLeaseRepository {
         private record Connector(String channelId, int metadataId) { }
         private final Set<Connector> extended = new HashSet<>();
         private final Supplier<Map<String, Map<Integer, PendingConnectorStatus>>> source;
+        private final BooleanSupplier canWithdrawHealth;
         private final Map<String, Map<Integer, PendingConnectorStatus>> published = new HashMap<>();
 
         public PendingPublication(Supplier<Map<String, Map<Integer, PendingConnectorStatus>>> source) {
+            this(source, () -> false);
+        }
+
+        /** Only the initiating heartbeat generation may withdraw a previously live health claim. */
+        public PendingPublication(Supplier<Map<String, Map<Integer, PendingConnectorStatus>>> source,
+                BooleanSupplier canWithdrawHealth) {
             this.source = source;
+            this.canWithdrawHealth = canWithdrawHealth;
         }
 
         private Map<String, Map<Integer, PendingConnectorStatus>> capture() {
@@ -355,16 +363,19 @@ public final class NodeLeaseRepository {
 
     public static boolean refreshObservationHealth(String leaseName, String nodeId, int leaseSeconds,
             BooleanSupplier stillCurrentAndHealthy, PendingPublication observations) {
-        return refreshOwnedLease(leaseName, nodeId, leaseSeconds, stillCurrentAndHealthy, session -> { }, observations);
+        return refreshOwnedLease(leaseName, nodeId, leaseSeconds, stillCurrentAndHealthy, session -> { },
+                observations, observations.canWithdrawHealth);
     }
 
     /** Renew/acquire a node-owned lease and atomically publish its associated state. */
     private static boolean refreshOwnedLease(String leaseName, String nodeId, int leaseSeconds,
-            BooleanSupplier stillCurrent, Consumer<SqlSession> publication, PendingPublication observations) {
+            BooleanSupplier stillCurrent, Consumer<SqlSession> publication, PendingPublication observations,
+            BooleanSupplier canWithdrawHealth) {
         SqlSession session = SqlConfig.getInstance().getSqlSessionManager().openSession(false);
         try {
             Map<String, Object> key = Map.of("leaseName", leaseName);
             Map<String, Object> row = session.selectOne(stmt("getNodeLease"), key);
+            boolean renewing = row != null;
             long epoch;
             if (row == null) {
                 epoch = 1L;
@@ -388,26 +399,37 @@ public final class NodeLeaseRepository {
                             "expectedLeaseEpoch", epoch, "leaseSeconds", leaseSeconds));
                     if (changed != 1) throw new IllegalStateException("Node-owned lease changed during publication");
                     epoch++;
+                    renewing = false;
                 }
             }
             LeaseFence fence = new LeaseFence(leaseName, nodeId, epoch);
             requireFence(session, fence);
             publication.accept(session);
-            requireFence(session, fence);
-            if (!stillCurrent.getAsBoolean()) {
-                session.rollback();
-                return false;
-            }
             // Every summary UPDATE and fence check can overlap another admission. Finish
             // both presence and health with a sample already covered by the transaction.
-            boolean rechecking = false;
-            while (observations.reconcile(session, nodeId, rechecking)) {
-                rechecking = true;
+            for (boolean rechecking = false; ; rechecking = true) {
                 requireFence(session, fence);
                 if (!stillCurrent.getAsBoolean()) {
+                    if (renewing && canWithdrawHealth.getAsBoolean()) {
+                        // Rolling back would restore the previous healthy lease. Expire its
+                        // locked epoch instead. Any late summaries remain untrusted until
+                        // the next heartbeat replaces presence and restores confidence.
+                        Map<String, Object> params = new HashMap<>();
+                        fence.bind(params);
+                        if (session.update(stmt("releaseNodeLease"), params) != 1) {
+                            throw new IllegalStateException("Observation health changed during withdrawal");
+                        }
+                        // Recheck only the generation: a recovered writer cannot undo the
+                        // cancellation or make the abandoned summary complete.
+                        if (canWithdrawHealth.getAsBoolean()) {
+                            session.commit();
+                            return false;
+                        }
+                    }
                     session.rollback();
                     return false;
                 }
+                if (!observations.reconcile(session, nodeId, rechecking)) break;
             }
             session.commit();
             return true;

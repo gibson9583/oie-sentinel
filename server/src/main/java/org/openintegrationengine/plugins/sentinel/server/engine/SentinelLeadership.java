@@ -526,7 +526,8 @@ public final class SentinelLeadership {
             throw new IllegalStateException("Deployment inventory changed while reading connector identities");
         }
         var observations = new NodeLeaseRepository.PendingPublication(
-                () -> PendingConnectorObservations.snapshotForPresence(inventory));
+                () -> PendingConnectorObservations.snapshotForPresence(inventory),
+                () -> isCurrentGeneration(generation));
         if (isCurrentGeneration(generation) && NodeLeaseRepository.refreshNodePresence(
                 PRESENCE_LEASE_NAME, NODE_ID, LEASE_SECONDS, inventory, observations,
                 () -> isCurrentGeneration(generation))) {

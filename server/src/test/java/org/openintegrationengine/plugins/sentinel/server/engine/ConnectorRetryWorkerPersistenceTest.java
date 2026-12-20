@@ -452,6 +452,97 @@ class ConnectorRetryWorkerPersistenceTest {
         dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), times(1));
     }
 
+    @ParameterizedTest
+    @CsvSource({"2,false", "2,true", "3,false", "3,true"})
+    void canceledRenewalWithdrawsLiveHealthBeforeOrAfterSummaryUpdate(int cancelAt, boolean recoverDuringCancel)
+            throws Exception {
+        Long incident = openIncidentWithUnevaluatedRecovery();
+        String node = SentinelLeadership.nodeId();
+        String health = (String) field(SentinelLeadership.class, "OBSERVATION_LEASE_NAME").get(null);
+        long epoch = NodeLeaseRepository.getNodeLease(health).getLeaseEpoch();
+        assertTrue(NodeLeaseRepository.listHealthyObservationNodeIds().contains(node));
+        startBlockedHeartbeatWrite(row(node, "RECEIVING", 7));
+        AtomicInteger checks = new AtomicInteger();
+        try (var admissions = mockStatic(PendingConnectorObservations.class, CALLS_REAL_METHODS)) {
+            admissions.when(PendingConnectorObservations::hasUnhealthyObservations).thenAnswer(call -> {
+                // The first check follows presence. The next two follow the health
+                // lease lock and the late DISCONNECTED summary UPDATE respectively.
+                int check = checks.incrementAndGet();
+                if (check == 1) PendingConnectorObservations.observe(row(node, "DISCONNECTED", 0), () -> true);
+                if (check == cancelAt) {
+                    // Advance the pending age across the stall threshold without sleeping.
+                    @SuppressWarnings("unchecked")
+                    var pending = (Map<Object, PendingConnectorObservations.PendingObservation>)
+                            field(PendingConnectorObservations.class, "pending").get(null);
+                    pending.replaceAll((key, value) -> CHANNEL.equals(value.row().getChannelId())
+                            ? new PendingConnectorObservations.PendingObservation(value.row(), value.observedThrough(),
+                                    System.nanoTime() - TimeUnit.SECONDS.toNanos(5), false) : value);
+                }
+                Object unhealthy = call.callRealMethod();
+                if (check == cancelAt && recoverDuringCancel) {
+                    release.countDown();
+                    ownedWorker.submit(() -> { }).get(3, TimeUnit.SECONDS);
+                    PendingConnectorObservations.flush();
+                }
+                return unhealthy;
+            });
+            SentinelLeadership.heartbeat(generation());
+        }
+        assertEquals(cancelAt, checks.get());
+        assertEquals(recoverDuringCancel, !PendingConnectorObservations.isPending(CHANNEL, 0));
+        var deployment = NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get(node);
+        assertEquals(deployed, deployment.deployedTime());
+        assertFalse(deployment.observationHealthy());
+        assertEquals(epoch + 1, NodeLeaseRepository.getNodeLease(health).getLeaseEpoch());
+        assertPeerRetainsIncident(incident);
+
+        release.countDown();
+        ownedWorker.submit(() -> { }).get(3, TimeUnit.SECONDS);
+        PendingConnectorObservations.flush();
+        SentinelLeadership.heartbeat(generation());
+        assertTrue(NodeLeaseRepository.listHealthyObservationNodeIds().contains(node));
+        evaluateAsPeer();
+        TriggerState trigger = TriggerStateRepository.getTriggerState(monitor.getId(), CHANNEL, 0);
+        assertEquals(TriggerStatus.PROBLEM, trigger.getState());
+        assertEquals(incident, trigger.getOpenAlertEventId());
+        assertEquals(AlertStatus.PROBLEM, AlertEventRepository.getAlertEvent(incident).getStatus());
+        dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), never());
+        dispatch.verify(() -> ActionDispatcher.onAlertOpened(any(), any()), never());
+    }
+
+    @Test
+    void retiredHeartbeatCannotExpireLiveHealthOrPublishLateSummary() throws Exception {
+        openIncidentWithUnevaluatedRecovery();
+        String node = SentinelLeadership.nodeId();
+        String health = (String) field(SentinelLeadership.class, "OBSERVATION_LEASE_NAME").get(null);
+        NodeLease live = NodeLeaseRepository.getNodeLease(health);
+        long generation = generation();
+        startBlockedHeartbeatWrite(row(node, "RECEIVING", 7));
+        AtomicInteger checks = new AtomicInteger();
+        try (var admissions = mockStatic(PendingConnectorObservations.class, CALLS_REAL_METHODS)) {
+            admissions.when(PendingConnectorObservations::hasUnhealthyObservations).thenAnswer(call -> {
+                int check = checks.incrementAndGet();
+                if (check == 1) PendingConnectorObservations.observe(row(node, "DISCONNECTED", 0), () -> true);
+                if (check == 3) {
+                    field(SentinelLeadership.class, "lifecycleGeneration").setLong(null, generation + 1);
+                    return true;
+                }
+                return false;
+            });
+            SentinelLeadership.heartbeat(generation);
+        }
+        assertEquals(generation + 1, generation());
+        NodeLease retained = NodeLeaseRepository.getNodeLease(health);
+        assertEquals(live.getLeaseEpoch(), retained.getLeaseEpoch());
+        assertEquals(live.getExpiresTime(), retained.getExpiresTime());
+        var deployment = NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get(node);
+        assertTrue(deployment.observationHealthy());
+        assertTrue(deployment.pendingStatus().contains("RECEIVING"));
+        assertFalse(deployment.pendingStatus().contains("DISCONNECTED"));
+        release.countDown();
+        ownedWorker.submit(() -> { }).get(3, TimeUnit.SECONDS);
+    }
+
     @Test
     void peerCannotCombineOlderPendingSummaryWithRestoredHealth() throws Exception {
         Long incident = openIncident(false);
