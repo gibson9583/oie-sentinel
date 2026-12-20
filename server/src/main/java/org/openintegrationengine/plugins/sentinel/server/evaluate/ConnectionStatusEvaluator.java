@@ -214,38 +214,40 @@ public final class ConnectionStatusEvaluator {
         JsonNode config = parseConfig(monitor.getConfigJson());
         Set<String> alertOnStates = parseAlertOnStates(config);
         Set<String> healthyNodes = NodeLeaseRepository.listHealthyObservationNodeIds();
-        List<ConnectorStatusEvent> persisted =
-                ConnectorStatusRepository.listLatestConnectorStatusEvents(channelId);
         List<ConnectorStatusEvent> current = new ArrayList<>();
-        for (ConnectorStatusEvent event : persisted) {
-            if (event == null || !connectorNodes.containsKey(event.getMetadataId())) {
-                continue;
-            }
-            String nodeId = normalizedNodeId(event.getNodeId());
-            if (!healthyNodes.contains(nodeId)) {
-                continue; // retain its deployment below, but do not trust stale telemetry
-            }
-            if (nodeId.equals(SentinelLeadership.nodeId())) {
-                var pending = PendingConnectorObservations.pendingState(channelId, event.getMetadataId());
-                // Busy TCP sources can have fresh work on every tick. Keep the durable
-                // reading only when neither state can breach this monitor. Even a return
-                // to the same alertable state could have restarted its duration.
-                if (pending != null && (pending.unhealthy()
-                        || !pending.deploymentTime().equals(event.getDeploymentTime())
-                        || alertOnStates.contains(event.getNewState()) || alertOnStates.contains(pending.state()))) {
+        try (var statusRead = PendingConnectorObservations.beginStatusRead(channelId, alertOnStates)) {
+            List<ConnectorStatusEvent> persisted =
+                    ConnectorStatusRepository.listLatestConnectorStatusEvents(channelId);
+            for (ConnectorStatusEvent event : persisted) {
+                if (event == null || !connectorNodes.containsKey(event.getMetadataId())) {
                     continue;
                 }
-            }
-            Instant deployment = connectorNodes.get(event.getMetadataId()).get(nodeId);
-            Instant observedAt = event.getChangedTime();
-            // The listener checked the original event timestamp against the
-            // deployment before writing. Older changed_time columns lose
-            // sub-second precision on some vendors, so compare the precise
-            // deployment marker rather than repeating that lower time bound.
-            // Historical rows without a marker remain unknown after upgrade.
-            if (deployment != null && deployment.equals(event.getDeploymentTime())
-                    && observedAt != null && !observedAt.isAfter(now)) {
-                current.add(event);
+                String nodeId = normalizedNodeId(event.getNodeId());
+                if (!healthyNodes.contains(nodeId)) {
+                    continue; // retain its deployment below, but do not trust stale telemetry
+                }
+                if (nodeId.equals(SentinelLeadership.nodeId())) {
+                    var pending = PendingConnectorObservations.pendingState(channelId, event.getMetadataId());
+                    // Busy TCP sources can have fresh work on every tick. Keep the durable
+                    // reading only when neither state can breach this monitor. Even a return
+                    // to the same alertable state could have restarted its duration.
+                    if (!statusRead.canUse(event) || (pending != null && (pending.unhealthy()
+                            || !pending.deploymentTime().equals(event.getDeploymentTime())
+                            || alertOnStates.contains(event.getNewState()) || alertOnStates.contains(pending.state())))) {
+                        continue;
+                    }
+                }
+                Instant deployment = connectorNodes.get(event.getMetadataId()).get(nodeId);
+                Instant observedAt = event.getChangedTime();
+                // The listener checked the original event timestamp against the
+                // deployment before writing. Older changed_time columns lose
+                // sub-second precision on some vendors, so compare the precise
+                // deployment marker rather than repeating that lower time bound.
+                // Historical rows without a marker remain unknown after upgrade.
+                if (deployment != null && deployment.equals(event.getDeploymentTime())
+                        && observedAt != null && !observedAt.isAfter(now)) {
+                    current.add(event);
+                }
             }
         }
         // The engine supplies a wall-clock deployment timestamp, not an

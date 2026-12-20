@@ -154,6 +154,90 @@ class ConnectorRetryWorkerPersistenceTest {
         dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), times(1));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void alertableWriteOverlappingReadCannotResolveIncident(boolean commitAfterRead) throws Exception {
+        Long incident = openIncidentWithUnevaluatedRecovery();
+        String node = SentinelLeadership.nodeId();
+        Future<?> write = startBlockedWrite(row(node, "DISCONNECTED", 20));
+
+        if (commitAfterRead) {
+            try (var repository = mockStatic(ConnectorStatusRepository.class, CALLS_REAL_METHODS)) {
+                repository.when(() -> ConnectorStatusRepository.listLatestConnectorStatusEvents(CHANNEL))
+                        .thenAnswer(invocation -> {
+                            Object persisted = invocation.callRealMethod();
+                            release.countDown();
+                            write.get(3, TimeUnit.SECONDS);
+                            PendingConnectorObservations.observe(row(node, "CONNECTED", 10), () -> true);
+                            return persisted;
+                        });
+                TriggerEvaluatorJob.evaluateMonitor(monitor, now);
+            }
+        } else {
+            PendingConnectorObservations.observe(row(node, "CONNECTED", 10), () -> true);
+            TriggerEvaluatorJob.evaluateMonitor(monitor, now);
+            release.countDown();
+            write.get(3, TimeUnit.SECONDS);
+        }
+
+        TriggerState retained = TriggerStateRepository.getTriggerState(monitor.getId(), CHANNEL, 0);
+        assertEquals(TriggerStatus.INSUFFICIENT_DATA, retained.getState());
+        assertEquals(incident, retained.getOpenAlertEventId());
+        assertEquals(AlertStatus.PROBLEM, AlertEventRepository.getAlertEvent(incident).getStatus());
+        dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), never());
+
+        PendingConnectorObservations.flush();
+        TriggerEvaluatorJob.evaluateMonitor(monitor, now.plusSeconds(1));
+        assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(incident).getStatus());
+        dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), times(1));
+    }
+
+    @Test
+    void selectedDisconnectCannotResolveIncidentWhileWriterChecksInventory() {
+        Long incident = openIncidentWithUnevaluatedRecovery();
+        String node = SentinelLeadership.nodeId();
+        Channel channel = engine.getDeployedChannel(CHANNEL);
+        when(engine.getDeployedChannel(CHANNEL)).thenAnswer(invocation -> {
+            PendingConnectorObservations.observe(row(node, "CONNECTED", 10), () -> true);
+            TriggerEvaluatorJob.evaluateMonitor(monitor, now);
+            return channel;
+        }).thenReturn(channel);
+
+        PendingConnectorObservations.observe(row(node, "DISCONNECTED", 20), () -> true);
+        PendingConnectorObservations.flush();
+
+        assertEquals("DISCONNECTED", ConnectorStatusRepository.listLatestConnectorStatusEvents(CHANNEL).get(0).getNewState());
+        TriggerState retained = TriggerStateRepository.getTriggerState(monitor.getId(), CHANNEL, 0);
+        assertEquals(TriggerStatus.INSUFFICIENT_DATA, retained.getState());
+        assertEquals(incident, retained.getOpenAlertEventId());
+        assertEquals(AlertStatus.PROBLEM, AlertEventRepository.getAlertEvent(incident).getStatus());
+        dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), never());
+
+        PendingConnectorObservations.flush();
+        TriggerEvaluatorJob.evaluateMonitor(monitor, now.plusSeconds(1));
+        assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(incident).getStatus());
+        dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), times(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void safeOrUnrelatedOverlapPreservesDurableRecovery(int writingMetadataId) throws Exception {
+        when(engine.getDeployedChannel(CHANNEL).getMetaDataIds()).thenReturn(List.of(0, 1));
+        Long incident = openIncidentWithUnevaluatedRecovery();
+        String state = writingMetadataId == 0 ? "RECEIVING" : "DISCONNECTED";
+        ConnectorStatusEvent writing = row(SentinelLeadership.nodeId(), state, 20);
+        writing.setMetadataId(writingMetadataId);
+        Future<?> write = startBlockedWrite(writing);
+
+        TriggerEvaluatorJob.evaluateMonitor(monitor, now);
+        assertEquals(TriggerStatus.OK, TriggerStateRepository.getTriggerState(monitor.getId(), CHANNEL, 0).getState());
+        assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(incident).getStatus());
+        dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), times(1));
+
+        release.countDown();
+        write.get(3, TimeUnit.SECONDS);
+    }
+
     @Test
     void pendingTrafficCannotMaskAlertableStatesOrFailedWrites() {
         String node = SentinelLeadership.nodeId();
@@ -215,6 +299,50 @@ class ConnectorRetryWorkerPersistenceTest {
     }
 
     @Test
+    void observationTimerPersistsWhileHeartbeatWaitsForPresenceLock() throws Exception {
+        createBlockedWorker();
+        release.countDown();
+        field(PendingConnectorObservations.class, "retryExecutor").set(null, ownedWorker);
+        SentinelLeadership.startHeartbeat();
+        long generation = generation();
+        ScheduledExecutorService scheduler = (ScheduledExecutorService)
+                field(SentinelLeadership.class, "heartbeatExecutor").get(null);
+        CountDownLatch heartbeatReachedInventory = new CountDownLatch(1);
+
+        try (Connection lock = DriverManager.getConnection(url); Statement statement = lock.createStatement()) {
+            lock.setAutoCommit(false);
+            statement.executeUpdate("LOCK TABLE sentinel_channel_presence IN EXCLUSIVE MODE");
+            // Run a real pass on the scheduled executor without waiting for the
+            // 30-second recurring heartbeat interval.
+            Future<?> heartbeat = scheduler.submit(() -> {
+                try (var controllers = mockStatic(ControllerFactory.class);
+                        var sqlConfig = mockStatic(SqlConfig.class)) {
+                    controllers.when(ControllerFactory::getFactory).thenAnswer(invocation -> {
+                        heartbeatReachedInventory.countDown();
+                        return factory;
+                    });
+                    sqlConfig.when(SqlConfig::getInstance).thenReturn(sql);
+                    SentinelLeadership.heartbeat(generation);
+                }
+            });
+            try {
+                assertTrue(heartbeatReachedInventory.await(3, TimeUnit.SECONDS));
+                PendingConnectorObservations.observe(row(SentinelLeadership.nodeId(), "DISCONNECTED", 10), () -> true);
+                assertTrue(entered.await(3, TimeUnit.SECONDS),
+                        "the observation timer must dispatch while the heartbeat waits for the presence lock");
+                awaitRetryComplete();
+                assertFalse(heartbeat.isDone(), "the heartbeat must still be blocked during the observation write");
+                assertEquals("DISCONNECTED", ConnectorStatusRepository.listLatestConnectorStatusEvents(CHANNEL).get(0)
+                        .getNewState());
+                assertEquals(1, attempts.get());
+            } finally {
+                lock.rollback();
+                heartbeat.get(5, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    @Test
     void repeatedStopRestartCannotMultiplyBlockedWorkersOrPublishOldGeneration() throws Exception {
         openIncident(true);
         stageAndStartBlockedRetry();
@@ -252,6 +380,21 @@ class ConnectorRetryWorkerPersistenceTest {
         assertNotNull(incident); dispatch.reset(); return incident;
     }
 
+    private Long openIncidentWithUnevaluatedRecovery() {
+        Long incident = openIncident(false);
+        PendingConnectorObservations.observe(row(SentinelLeadership.nodeId(), "IDLE", 30), () -> true);
+        PendingConnectorObservations.flush();
+        return incident;
+    }
+
+    private Future<?> startBlockedWrite(ConnectorStatusEvent observation) throws InterruptedException {
+        PendingConnectorObservations.observe(observation, () -> true);
+        createBlockedWorker();
+        Future<?> write = ownedWorker.submit(PendingConnectorObservations::flush);
+        assertTrue(entered.await(3, TimeUnit.SECONDS), "isolated JDBC writer must reach the insert");
+        return write;
+    }
+
     private void stageAndStartBlockedRetry() throws Exception {
         try (MockedStatic<ConnectorStatusRepository> insert = mockStatic(ConnectorStatusRepository.class)) {
             insert.when(() -> ConnectorStatusRepository.insertConnectorStatusEvent(any()))
@@ -260,6 +403,13 @@ class ConnectorRetryWorkerPersistenceTest {
             PendingConnectorObservations.flush();
         }
         assertTrue(PendingConnectorObservations.isPending(CHANNEL, 0));
+        createBlockedWorker();
+        field(PendingConnectorObservations.class, "retryExecutor").set(null, ownedWorker);
+        SentinelLeadership.startHeartbeat();
+        assertTrue(entered.await(3, TimeUnit.SECONDS), "heartbeat must schedule its retry on the isolated worker");
+    }
+
+    private void createBlockedWorker() {
         ownedWorker = Executors.newSingleThreadExecutor(task -> new Thread(() -> {
             try (MockedStatic<ControllerFactory> controllers = mockStatic(ControllerFactory.class);
                     MockedStatic<SqlConfig> sqlConfig = mockStatic(SqlConfig.class);
@@ -278,9 +428,6 @@ class ConnectorRetryWorkerPersistenceTest {
                 task.run();
             } catch (Throwable failure) { workerFailure.set(failure); }
         }, "sentinel-blocked-retry-test"));
-        field(PendingConnectorObservations.class, "retryExecutor").set(null, ownedWorker);
-        SentinelLeadership.startHeartbeat();
-        assertTrue(entered.await(3, TimeUnit.SECONDS), "heartbeat must schedule its retry on the isolated worker");
     }
 
     private void awaitRetryComplete() throws Exception {

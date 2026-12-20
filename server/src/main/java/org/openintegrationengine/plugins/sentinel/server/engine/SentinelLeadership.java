@@ -16,6 +16,7 @@ import java.util.HashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -264,10 +265,9 @@ public final class SentinelLeadership {
      * leadership answer to consult rather than racing the first renewal.
      *
      * <p>The first acquire-or-renew pass runs synchronously on the caller's
-     * thread for exactly that reason; the periodic passes then follow on a
-     * single named daemon thread. Named so a thread dump during an HA incident
-     * shows immediately whether the heartbeat is stuck, daemon so a heartbeat
-     * blocked in a database call can never hold the JVM open.</p>
+     * thread for exactly that reason. Subsequent passes run serially on a
+     * two-thread daemon scheduler so the connector timer can still signal
+     * the writer during a blocked heartbeat.</p>
      *
      * <p>Idempotence guard mirrors {@code SentinelScheduler.start} and
      * {@code ActionDispatcher.startDispatchExecutor}: a second call logs and
@@ -296,8 +296,9 @@ public final class SentinelLeadership {
         standingDown = false;
         long generation = ++lifecycleGeneration;
 
-        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(runnable -> {
-            Thread thread = new Thread(runnable, "sentinel-leadership");
+        AtomicInteger threadNumber = new AtomicInteger();
+        ScheduledExecutorService executor = Executors.newScheduledThreadPool(2, runnable -> {
+            Thread thread = new Thread(runnable, "sentinel-leadership-" + threadNumber.incrementAndGet());
             thread.setDaemon(true);
             return thread;
         });
@@ -305,8 +306,8 @@ public final class SentinelLeadership {
 
         heartbeat(generation);
 
-        // This timer only signals the single writer. Status inserts never run on
-        // the leadership thread or the engine's status consumer.
+        // A heartbeat can block on a lease write. Keep a second scheduler
+        // thread available to signal the single connector observation writer.
         executor.scheduleWithFixedDelay(() -> PendingConnectorObservations.requestFlush(generation, false),
                 250, 250, TimeUnit.MILLISECONDS);
         executor.scheduleAtFixedRate(() -> heartbeat(generation),

@@ -2,6 +2,10 @@
 package org.openintegrationengine.plugins.sentinel.server.engine;
 
 import java.time.Instant;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
@@ -34,6 +38,9 @@ public final class PendingConnectorObservations {
     private static final long STALL_NANOS = TimeUnit.SECONDS.toNanos(5);
     private static final ConcurrentHashMap<Identity, PendingObservation> pending = new ConcurrentHashMap<>();
     private static final ReentrantLock writer = new ReentrantLock();
+    private static final Map<String, Set<StatusRead>> statusReads = new HashMap<>();
+    // Access only while holding statusReads. There is at most one JDBC writer.
+    private static ConnectorStatusEvent writing;
     private static final Object retryWorkerLock = new Object();
     private static ExecutorService retryExecutor;
     private static boolean retryInFlight;
@@ -122,6 +129,82 @@ public final class PendingConnectorObservations {
                 observation.unhealthy(System.nanoTime()));
     }
 
+    /**
+     * Tracks writes that overlap the SQL read and the pending lookup. An
+     * in-flight write can still commit after a newer admission replaces it.
+     */
+    public static StatusRead beginStatusRead(String channelId, Set<String> alertOnStates) {
+        StatusRead read = new StatusRead(channelId, Set.copyOf(alertOnStates));
+        synchronized (statusReads) {
+            if (writing != null && channelId.equals(writing.getChannelId())) read.includeWrite(writing);
+            statusReads.computeIfAbsent(channelId, ignored -> new HashSet<>()).add(read);
+        }
+        return read;
+    }
+
+    private record WriteOverlap(Instant deploymentTime, boolean unsafe) { }
+
+    public static final class StatusRead implements AutoCloseable {
+        private final String channelId;
+        private final Set<String> alertOnStates;
+        private final Map<Integer, WriteOverlap> overlaps = new HashMap<>();
+
+        private StatusRead(String channelId, Set<String> alertOnStates) {
+            this.channelId = channelId;
+            this.alertOnStates = alertOnStates;
+        }
+
+        private void includeWrite(ConnectorStatusEvent row) {
+            int metadataId = row.getMetadataId();
+            Instant deployment = row.getDeploymentTime();
+            WriteOverlap prior = overlaps.get(metadataId);
+            boolean unsafe = alertOnStates.contains(row.getNewState())
+                    || (prior != null && (prior.unsafe() || !deployment.equals(prior.deploymentTime())));
+            overlaps.put(metadataId, new WriteOverlap(deployment, unsafe));
+        }
+
+        /** Call after sampling pending state so the same write cannot fall between the two reads. */
+        public boolean canUse(ConnectorStatusEvent row) {
+            synchronized (statusReads) {
+                WriteOverlap overlap = overlaps.get(row.getMetadataId());
+                // Concurrent same-deployment writes between non-alerting states
+                // preserve a durable recovery during sustained traffic.
+                return overlap == null || (!overlap.unsafe() && overlap.deploymentTime().equals(row.getDeploymentTime())
+                        && !alertOnStates.contains(row.getNewState()));
+            }
+        }
+
+        @Override
+        public void close() {
+            synchronized (statusReads) {
+                statusReads.computeIfPresent(channelId, (ignored, reads) -> {
+                    reads.remove(this);
+                    return reads.isEmpty() ? null : reads;
+                });
+            }
+        }
+    }
+
+    private static PendingObservation selectWrite(Identity key, boolean retryFailures) {
+        synchronized (statusReads) {
+            // Select the latest intent while readers are excluded from validating
+            // a snapshot. Inventory lookup can block after selection.
+            PendingObservation observation = pending.get(key);
+            if (observation == null || (observation.failed() && !retryFailures)) return null;
+            writing = observation.row();
+            for (StatusRead read : statusReads.getOrDefault(key.channelId(), Set.of())) {
+                read.includeWrite(writing);
+            }
+            return observation;
+        }
+    }
+
+    private static void endWrite() {
+        synchronized (statusReads) {
+            writing = null;
+        }
+    }
+
     static boolean hasUnhealthyObservations() {
         long now = System.nanoTime();
         for (PendingObservation observation : pending.values()) {
@@ -188,11 +271,10 @@ public final class PendingConnectorObservations {
         if (!SentinelLeadership.isConnectorObservationGenerationCurrent(generation)) return;
         if (pending.isEmpty() || !writer.tryLock()) return;
         try {
-            for (var entry : pending.entrySet()) {
+            for (Identity key : pending.keySet()) {
                 if (!SentinelLeadership.isConnectorObservationGenerationCurrent(generation)) return;
-                Identity key = entry.getKey();
-                PendingObservation observation = entry.getValue();
-                if (observation.failed() && !retryFailures) continue;
+                PendingObservation observation = selectWrite(key, retryFailures);
+                if (observation == null) continue;
                 ConnectorStatusEvent row = observation.row();
                 try {
                     Channel channel = ControllerFactory.getFactory().createEngineController()
@@ -239,6 +321,8 @@ public final class PendingConnectorObservations {
                                     : latest);
                     log.warn("Connector observation for {}/{} remains pending; heartbeat will retry",
                             key.channelId(), key.metadataId(), failure);
+                } finally {
+                    endWrite();
                 }
             }
         } finally {
