@@ -11,6 +11,7 @@ import com.mirth.connect.donkey.server.channel.Channel;
 import com.mirth.connect.donkey.server.event.ConnectionStatusEvent;
 import com.mirth.connect.server.controllers.*;
 import org.openintegrationengine.plugins.sentinel.server.db.*;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.ConnectorDeployment;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.*;
 import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
 
@@ -81,9 +82,9 @@ class ConnectorObservationRetryTest {
         assertEquals(1, saved.size()); assertTrue(PendingConnectorObservations.isPending(ID, 0));
         repository.when(() -> ConnectorStatusRepository.listLatestConnectorStatusEvents(ID)).thenReturn(List.copyOf(saved));
         try (var leases = mockStatic(NodeLeaseRepository.class)) {
-            leases.when(NodeLeaseRepository::listHealthyObservationNodeIds).thenReturn(Set.of(SentinelLeadership.nodeId()));
+
             leases.when(() -> NodeLeaseRepository.listActiveConnectorDeployments(ID))
-                    .thenReturn(Map.of(0, Map.of(SentinelLeadership.nodeId(), deployed)));
+                    .thenReturn(Map.of(0, Map.of(SentinelLeadership.nodeId(), new ConnectorDeployment(deployed, null, true))));
             Monitor monitor = new Monitor(); monitor.setConfigJson("{\"alertOnStates\":[\"DISCONNECTED\"]}");
             assertEquals(EvaluationOutcome.Result.INSUFFICIENT_DATA,
                     ConnectionStatusEvaluator.evaluate(monitor, ID, now).get(0).outcome.getResult());
@@ -161,7 +162,7 @@ class ConnectorObservationRetryTest {
             leases.when(() -> NodeLeaseRepository.getNodeLease("sentinel-engine")).thenReturn(leader);
             SentinelLeadership.heartbeat(999L);
             leases.verify(() -> NodeLeaseRepository.refreshNodePresence(anyString(), anyString(), anyInt(),
-                    any(), any(java.util.function.BooleanSupplier.class)));
+                    any(), any(), any(java.util.function.BooleanSupplier.class)));
             leases.verify(() -> NodeLeaseRepository.refreshObservationHealth(anyString(), anyString(), anyInt(),
                     any(java.util.function.BooleanSupplier.class)), never());
             assertEquals(1, scheduledRetries.size()); scheduledRetries.remove().run();
@@ -178,7 +179,7 @@ class ConnectorObservationRetryTest {
             assertEquals(1, saved.size());
             SentinelLeadership.heartbeat(999L);
             leases.verify(() -> NodeLeaseRepository.refreshNodePresence(anyString(), anyString(), eq(90),
-                    any(), any(java.util.function.BooleanSupplier.class)), times(3));
+                    any(), any(), any(java.util.function.BooleanSupplier.class)), times(3));
             leases.verify(() -> NodeLeaseRepository.refreshObservationHealth(anyString(), anyString(), eq(90),
                     any(java.util.function.BooleanSupplier.class)));
         } finally {

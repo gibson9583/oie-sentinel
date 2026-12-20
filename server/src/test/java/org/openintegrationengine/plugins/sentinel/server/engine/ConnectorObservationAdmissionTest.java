@@ -18,6 +18,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.MockedStatic;
 import org.openintegrationengine.plugins.sentinel.server.db.*;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.ConnectorDeployment;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.*;
 import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
 
@@ -194,9 +195,9 @@ class ConnectorObservationAdmissionTest {
 
     private EvaluationOutcome evaluate(int minDuration) {
         try (MockedStatic<NodeLeaseRepository> leases = mockStatic(NodeLeaseRepository.class)) {
-            leases.when(NodeLeaseRepository::listHealthyObservationNodeIds).thenReturn(Set.of(SentinelLeadership.nodeId()));
+
             leases.when(() -> NodeLeaseRepository.listActiveConnectorDeployments(ID))
-                    .thenReturn(Map.of(0, Map.of(SentinelLeadership.nodeId(), deployed)));
+                    .thenReturn(Map.of(0, Map.of(SentinelLeadership.nodeId(), new ConnectorDeployment(deployed, null, true))));
             Monitor monitor = new Monitor(); monitor.setConfigJson("{\"minDurationSeconds\":" + minDuration + "}");
             return ConnectionStatusEvaluator.evaluate(monitor, ID, now).get(0).outcome;
         }

@@ -13,11 +13,15 @@ import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
 import com.mirth.connect.donkey.model.event.ConnectionStatusEventType;
 import com.mirth.connect.donkey.server.channel.Channel;
 import com.mirth.connect.server.controllers.ControllerFactory;
 import org.openintegrationengine.plugins.sentinel.server.db.ConnectorStatusRepository;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.ChannelDeployment;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.ConnectorStatusOnset;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.PendingConnectorStatus;
 import org.openintegrationengine.plugins.sentinel.shared.model.ConnectorStatusEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -120,21 +124,55 @@ public final class PendingConnectorObservations {
     }
 
     /** Immutable view of one admission, without exposing the writer's mutable row. */
-    public record PendingState(String state, Instant deploymentTime, boolean unhealthy) { }
+    public record PendingState(String state, Instant changedTime, Instant deploymentTime, boolean unhealthy) { }
 
     public static PendingState pendingState(String channelId, int metadataId) {
         PendingObservation observation = pending.get(new Identity(channelId, metadataId));
         if (observation == null) return null;
-        return new PendingState(observation.row().getNewState(), observation.row().getDeploymentTime(),
-                observation.unhealthy(System.nanoTime()));
+        return new PendingState(observation.row().getNewState(), observation.row().getChangedTime(),
+                observation.row().getDeploymentTime(), observation.unhealthy(System.nanoTime()));
+    }
+
+    /** Capture the latest pending and selected writes for the heartbeat's runtime inventory. */
+    static Map<String, Map<Integer, PendingConnectorStatus>> snapshotForPresence(Map<String, ChannelDeployment> inventory) {
+        Map<String, Map<Integer, PendingConnectorStatus>> summaries = new HashMap<>();
+        synchronized (statusReads) {
+            for (var entry : pending.entrySet()) {
+                ConnectorStatusEvent row = entry.getValue().row();
+                if (matchesDeployment(inventory, row)) {
+                    summaries.computeIfAbsent(row.getChannelId(), ignored -> new HashMap<>()).put(row.getMetadataId(),
+                            new PendingConnectorStatus(onset(row), null));
+                }
+            }
+            ConnectorStatusEvent selected = writing;
+            if (selected != null && matchesDeployment(inventory, selected)) {
+                var connectors = summaries.computeIfAbsent(selected.getChannelId(), ignored -> new HashMap<>());
+                ConnectorStatusOnset selectedOnset = onset(selected);
+                connectors.compute(selected.getMetadataId(), (ignored, summary) -> {
+                    ConnectorStatusOnset latest = summary == null ? null : summary.pending();
+                    return selectedOnset.equals(latest) ? summary : new PendingConnectorStatus(latest, selectedOnset);
+                });
+            }
+        }
+        return summaries;
+    }
+
+    private static boolean matchesDeployment(Map<String, ChannelDeployment> inventory, ConnectorStatusEvent row) {
+        ChannelDeployment deployment = inventory.get(row.getChannelId());
+        return deployment != null && deployment.deployedTime().equals(row.getDeploymentTime())
+                && deployment.metadataIds().contains(row.getMetadataId());
+    }
+
+    private static ConnectorStatusOnset onset(ConnectorStatusEvent row) {
+        return new ConnectorStatusOnset(row.getNewState(), row.getChangedTime());
     }
 
     /**
      * Tracks writes that overlap the SQL read and the pending lookup. An
      * in-flight write can still commit after a newer admission replaces it.
      */
-    public static StatusRead beginStatusRead(String channelId, Set<String> alertOnStates) {
-        StatusRead read = new StatusRead(channelId, Set.copyOf(alertOnStates));
+    public static StatusRead beginStatusRead(String channelId, BiPredicate<String, Instant> canBreach) {
+        StatusRead read = new StatusRead(channelId, canBreach);
         synchronized (statusReads) {
             if (writing != null && channelId.equals(writing.getChannelId())) read.includeWrite(writing);
             statusReads.computeIfAbsent(channelId, ignored -> new HashSet<>()).add(read);
@@ -146,31 +184,30 @@ public final class PendingConnectorObservations {
 
     public static final class StatusRead implements AutoCloseable {
         private final String channelId;
-        private final Set<String> alertOnStates;
+        private final BiPredicate<String, Instant> canBreach;
         private final Map<Integer, WriteOverlap> overlaps = new HashMap<>();
 
-        private StatusRead(String channelId, Set<String> alertOnStates) {
+        private StatusRead(String channelId, BiPredicate<String, Instant> canBreach) {
             this.channelId = channelId;
-            this.alertOnStates = alertOnStates;
+            this.canBreach = canBreach;
         }
 
         private void includeWrite(ConnectorStatusEvent row) {
             int metadataId = row.getMetadataId();
             Instant deployment = row.getDeploymentTime();
             WriteOverlap prior = overlaps.get(metadataId);
-            boolean unsafe = alertOnStates.contains(row.getNewState())
+            boolean unsafe = canBreach.test(row.getNewState(), row.getChangedTime())
                     || (prior != null && (prior.unsafe() || !deployment.equals(prior.deploymentTime())));
             overlaps.put(metadataId, new WriteOverlap(deployment, unsafe));
         }
 
         /** Call after sampling pending state so the same write cannot fall between the two reads. */
-        public boolean canUse(ConnectorStatusEvent row) {
+        public boolean canUse(ConnectorStatusEvent row, boolean durableBreaching) {
             synchronized (statusReads) {
                 WriteOverlap overlap = overlaps.get(row.getMetadataId());
-                // Concurrent same-deployment writes between non-alerting states
-                // preserve a durable recovery during sustained traffic.
-                return overlap == null || (!overlap.unsafe() && overlap.deploymentTime().equals(row.getDeploymentTime())
-                        && !alertOnStates.contains(row.getNewState()));
+                // An overlapping write may replace the durable state or restart its duration.
+                return overlap == null || (!durableBreaching && !overlap.unsafe()
+                        && overlap.deploymentTime().equals(row.getDeploymentTime()));
             }
         }
 

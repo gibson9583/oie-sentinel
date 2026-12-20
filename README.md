@@ -49,7 +49,9 @@ every 250 ms, so slow database writes do not block the engine's status listener.
 intermediate states can be coalesced before persistence. Returning to a previous state starts
 a new duration interval. The listener warns at most once a minute if it falls 10 seconds behind.
 
-Each heartbeat checks for failed writes or connectors waiting at least five seconds for writer
+Each heartbeat publishes pending and in-flight observations with the connector inventory. A leader
+on another node uses that snapshot to check whether a pending state could change its last persisted
+verdict. Each heartbeat also checks for failed writes or connectors waiting at least five seconds for writer
 progress. Either condition suspends trust in that node's observations until a healthy heartbeat.
 Deployment presence stays active so missing data cannot resolve an incident.
 

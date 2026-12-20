@@ -412,6 +412,8 @@ final class DatabaseMatrixSupport {
         assertTrue(columnExists(connection, "sentinel_node_lease", "lease_epoch"), vendor + " missing fencing epoch");
         assertTrue(columnExists(connection, "sentinel_connector_status_event", "node_id"), vendor + " missing connector identity");
         assertTrue(columnExists(connection, "sentinel_connector_status_event", "deployment_time"), vendor + " missing observation deployment identity");
+        assertEquals(DatabaseMetaData.columnNullable, nullability(connection, "sentinel_channel_presence", "pending_status"),
+                vendor + " must accept presence without a pending connector status");
         assertTrue(indexExists(connection, "sentinel_connector_status_event", "idx_sentinel_conn_node_id"), vendor + " missing connector index");
         assertTrue(indexExists(connection, "sentinel_alert_event", "idx_sentinel_alert_problem"), vendor + " missing problem outbox index");
         assertTrue(indexExists(connection, "sentinel_alert_event", "idx_sentinel_alert_resolution"), vendor + " missing resolution outbox index");
@@ -649,6 +651,14 @@ final class DatabaseMatrixSupport {
                     || "sentinel_match_sample".equals(table) && sourceVersion < 14 ? 0
                     : "sentinel_connector_status_event".equals(table) && sourceVersion == 11 ? 2 : 1;
             assertEquals(expected, rowCount(connection, table), "Upgrade lost existing data in " + table);
+        }
+        if (sourceVersion >= 11 && sourceVersion < 16) {
+            try (Statement sql = connection.createStatement(); ResultSet rows = sql.executeQuery(
+                    "SELECT pending_status FROM sentinel_channel_presence WHERE node_id = 'matrix-node'")) {
+                assertTrue(rows.next(), "Upgrade dropped the legacy presence row");
+                org.junit.jupiter.api.Assertions.assertNull(rows.getString(1), "Upgrade invented a pending connector status");
+                assertFalse(rows.next());
+            }
         }
         // Every row from before v14 is a channel row, and relaxing channel_id
         // must not have touched its value.

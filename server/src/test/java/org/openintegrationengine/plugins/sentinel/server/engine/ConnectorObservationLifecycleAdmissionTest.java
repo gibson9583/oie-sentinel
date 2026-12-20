@@ -33,6 +33,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.openintegrationengine.plugins.sentinel.server.db.ConnectorStatusRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.ConnectorDeployment;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.ConnectionStatusEvaluator;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.EvaluationOutcome;
 import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
@@ -90,11 +91,10 @@ class ConnectorObservationLifecycleAdmissionTest {
         mocks.add(repositoryMock());
         MockedStatic<NodeLeaseRepository> leases = mockStatic(NodeLeaseRepository.class);
         leases.when(NodeLeaseRepository::getDatabaseTime).thenReturn(now);
-        leases.when(NodeLeaseRepository::listHealthyObservationNodeIds)
-                .thenReturn(Set.of(SentinelLeadership.nodeId()));
+
         leases.when(() -> NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL))
                 .thenAnswer(call -> Map.of(0, Map.of(SentinelLeadership.nodeId(),
-                        deployed.get().getDeployDate().toInstant())));
+                        new ConnectorDeployment(deployed.get().getDeployDate().toInstant(), null, true))));
         mocks.add(leases);
 
         deployed.set(channel(initialDeployment));

@@ -25,8 +25,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 class SentinelMigratorTest {
 
     @Test
-    void latestSchemaIncludesBothLifecycleOutboxes() {
-        assertEquals(15, SentinelMigrator.LATEST_VERSION);
+    void latestSchemaIncludesConnectorPendingStatus() {
+        assertEquals(16, SentinelMigrator.LATEST_VERSION);
     }
 
     @ParameterizedTest

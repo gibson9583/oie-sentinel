@@ -73,7 +73,7 @@ class MysqlTimestampResultMappingTest {
     private static final Shape CONNECTOR = new Shape(
             "id channel_id metadata_id node_id previous_state new_state changed_time deployment_time",
             "changed_time deployment_time", "deployment_time", true);
-    private static final Shape PRESENCE = new Shape("metadata_id node_id deployed_time", "deployed_time", "", false);
+    private static final Shape PRESENCE = new Shape("metadata_id node_id deployed_time pending_status lease_name", "deployed_time", "lease_name", false);
     private static final Shape MATCH = new Shape("id node_id monitor_id channel_id sample_time match_count samples_json complete",
             "sample_time", "", true);
     private static final Shape MATCH_COUNT = new Shape("id node_id sample_time match_count second_counts complete",
@@ -184,9 +184,10 @@ class MysqlTimestampResultMappingTest {
         Set<String> flags = words("enabled suppressed problem_pending resolution_pending success complete");
         for (String column : shape.columns().split(" ")) {
             Object value;
-            if (words(shape.timestamps()).contains(column)) {
-                value = nulls && words(shape.nullable()).contains(column) ? null
-                        : Timestamp.valueOf("2026-10-15 12:34:56.123456");
+            if (nulls && words(shape.nullable()).contains(column)) {
+                value = null;
+            } else if (words(shape.timestamps()).contains(column)) {
+                value = Timestamp.valueOf("2026-10-15 12:34:56.123456");
             } else if (big.contains(column) || column.equals("id") && shape.bigId()) value = 3_000_000_001L;
             else if (integers.contains(column) || column.equals("id")) value = 17;
             else if (flags.contains(column)) value = Boolean.FALSE;
@@ -211,7 +212,8 @@ class MysqlTimestampResultMappingTest {
                     Object value = data.get(column);
                     return switch (method) {
                         case "getColumnLabel", "getColumnName" -> column;
-                        case "getColumnClassName" -> timestamps.contains(column) ? LocalDateTime.class.getName() : value.getClass().getName();
+                        case "getColumnClassName" -> timestamps.contains(column) ? LocalDateTime.class.getName()
+                                : value != null ? value.getClass().getName() : String.class.getName();
                         case "getColumnType" -> timestamps.contains(column) ? Types.TIMESTAMP
                                 : value instanceof Integer ? Types.INTEGER : value instanceof Long ? Types.BIGINT
                                 : value instanceof Boolean ? Types.BIT : value instanceof Double ? Types.DOUBLE

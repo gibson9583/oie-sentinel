@@ -825,8 +825,9 @@
     </delete>
 
     <insert id="insertChannelPresence" parameterType="map">
-        INSERT INTO sentinel_channel_presence (channel_id, node_id, metadata_id, deployed_time)
-        VALUES (#{channelId}, #{nodeId}, #{metadataId,jdbcType=INTEGER}, #{deployedTime,jdbcType=TIMESTAMP})
+        INSERT INTO sentinel_channel_presence (channel_id, node_id, metadata_id, deployed_time, pending_status)
+        VALUES (#{channelId}, #{nodeId}, #{metadataId,jdbcType=INTEGER}, #{deployedTime,jdbcType=TIMESTAMP},
+                #{pendingStatus,jdbcType=VARCHAR})
     </insert>
 
     <select id="listActiveDeployedChannelIds" resultType="string">
@@ -846,11 +847,17 @@
         <result property="metadata_id" column="metadata_id" />
         <result property="node_id" column="node_id" />
         <result property="deployed_time" column="deployed_time" javaType="java.sql.Timestamp" />
+        <result property="pending_status" column="pending_status" javaType="java.lang.String" />
+        <result property="lease_name" column="lease_name" javaType="java.lang.String" />
     </resultMap>
 
+    <!-- Hold presence read locks through the join so a heartbeat cannot replace those rows mid-read. -->
     <select id="listActiveConnectorNodes" parameterType="map" resultMap="connectorPresenceResult">
-        SELECT presence.metadata_id, presence.node_id, presence.deployed_time FROM sentinel_channel_presence presence
+        SELECT presence.metadata_id, presence.node_id, presence.deployed_time, presence.pending_status, observation.lease_name
+        FROM sentinel_channel_presence presence WITH (REPEATABLEREAD)
         INNER JOIN sentinel_node_lease lease ON lease.node_id = presence.node_id
+        LEFT JOIN sentinel_node_lease observation ON observation.node_id = presence.node_id
+          AND observation.lease_name LIKE 'sentinel-observation-%' AND observation.expires_time &gt; GETUTCDATE()
         WHERE presence.channel_id = #{channelId}
           AND lease.lease_name LIKE 'sentinel-presence-%' AND lease.expires_time &gt; GETUTCDATE()
     </select>

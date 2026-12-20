@@ -14,13 +14,16 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import org.apache.ibatis.session.SqlSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.mirth.connect.donkey.model.event.ConnectionStatusEventType;
 import com.mirth.connect.server.util.SqlConfig;
 
+import org.openintegrationengine.plugins.sentinel.server.util.Json;
 import org.openintegrationengine.plugins.sentinel.shared.model.NodeLease;
 
 /**
@@ -118,8 +121,8 @@ public final class NodeLeaseRepository {
     }
 
     /**
-     * Nodes whose connector-observation stream has no known uncommitted
-     * transition. This is independent of deployment presence: stale telemetry
+     * Nodes whose connector-observation stream has no known failed or stalled
+     * writes. This is independent of deployment presence: stale telemetry
      * makes a deployed connector unknown, never absent from the inventory.
      */
     public static Set<String> listHealthyObservationNodeIds() {
@@ -143,21 +146,43 @@ public final class NodeLeaseRepository {
         return result;
     }
 
-    /** Deployment-time floors identify which persisted observations may describe the current runtime. */
-    public static Map<Integer, Map<String, Instant>> listActiveConnectorDeployments(String channelId) {
+    /** Reads runtime deployment, pending status and observation health in the same statement. */
+    public static Map<Integer, Map<String, ConnectorDeployment>> listActiveConnectorDeployments(String channelId) {
         try {
             List<Map<String, Object>> rows = SqlConfig.getInstance().getSqlSessionManager()
                     .selectList(stmt("listActiveConnectorNodes"), Map.of("channelId", channelId));
-            Map<Integer, Map<String, Instant>> result = new HashMap<>();
+            Map<Integer, Map<String, ConnectorDeployment>> result = new HashMap<>();
             for (Map<String, Object> row : rows) {
                 int metadataId = ((Number) row.get("metadata_id")).intValue();
                 Instant deployed = toInstant(row.get("deployed_time"));
                 if (deployed == null) throw new IllegalStateException("Missing runtime deployment timestamp");
-                result.computeIfAbsent(metadataId, ignored -> new HashMap<>()).put((String) row.get("node_id"), deployed);
+                result.computeIfAbsent(metadataId, ignored -> new HashMap<>()).put((String) row.get("node_id"),
+                        new ConnectorDeployment(deployed, (String) row.get("pending_status"), row.get("lease_name") != null));
             }
             return result;
         } catch (Exception e) {
             throw new RepositoryException("Failed to read the active cluster connector inventory", e);
+        }
+    }
+
+    /** One connector deployment and the observation information visible with that deployment. */
+    public record ConnectorDeployment(Instant deployedTime, String pendingStatus, boolean observationHealthy) { }
+
+    public record ConnectorStatusOnset(String state, Instant changedTime) {
+        public ConnectorStatusOnset {
+            ConnectionStatusEventType type = ConnectionStatusEventType.valueOf(state);
+            if (type == ConnectionStatusEventType.INFO || type == ConnectionStatusEventType.FAILURE || changedTime == null) {
+                throw new IllegalArgumentException("A pending observation needs a connection state and timestamp");
+            }
+        }
+    }
+
+    /** The latest admission and the separately selected write, when they differ. */
+    public record PendingConnectorStatus(ConnectorStatusOnset pending, ConnectorStatusOnset writing) {
+        public PendingConnectorStatus {
+            if (pending == null && writing == null) {
+                throw new IllegalArgumentException("A pending summary needs an observation");
+            }
         }
     }
 
@@ -188,14 +213,29 @@ public final class NodeLeaseRepository {
      */
     public static boolean refreshNodePresence(String leaseName, String nodeId, int leaseSeconds,
             Map<String, ChannelDeployment> deployedChannels, BooleanSupplier stillCurrent) {
+        return refreshNodePresence(leaseName, nodeId, leaseSeconds, deployedChannels, Map::of, stillCurrent);
+    }
+
+    public static boolean refreshNodePresence(String leaseName, String nodeId, int leaseSeconds,
+            Map<String, ChannelDeployment> deployedChannels,
+            Supplier<Map<String, Map<Integer, PendingConnectorStatus>>> capturePending,
+            BooleanSupplier stillCurrent) {
         Map<String, ChannelDeployment> channels = Map.copyOf(deployedChannels);
         return refreshOwnedLease(leaseName, nodeId, leaseSeconds, stillCurrent, session -> {
             session.delete(stmt("deleteChannelPresenceByNode"), Map.of("nodeId", nodeId));
+            // Sample after acquiring the lease lock so lock contention does not age the summary.
+            Map<String, Map<Integer, PendingConnectorStatus>> pending = capturePending.get();
             for (Map.Entry<String, ChannelDeployment> channel : channels.entrySet()) {
+                Map<Integer, PendingConnectorStatus> statuses = pending.getOrDefault(channel.getKey(), Map.of());
                 for (Integer metadataId : channel.getValue().metadataIds()) {
-                    session.insert(stmt("insertChannelPresence"), Map.of("channelId", channel.getKey(),
-                            "nodeId", nodeId, "metadataId", metadataId,
-                            "deployedTime", Timestamp.from(channel.getValue().deployedTime())));
+                    PendingConnectorStatus status = statuses.get(metadataId);
+                    Map<String, Object> params = new HashMap<>();
+                    params.put("channelId", channel.getKey());
+                    params.put("nodeId", nodeId);
+                    params.put("metadataId", metadataId);
+                    params.put("deployedTime", Timestamp.from(channel.getValue().deployedTime()));
+                    params.put("pendingStatus", status == null ? null : Json.write(status));
+                    session.insert(stmt("insertChannelPresence"), params);
                 }
             }
         });

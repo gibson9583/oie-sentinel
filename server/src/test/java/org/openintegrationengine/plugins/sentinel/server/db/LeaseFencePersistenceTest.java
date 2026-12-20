@@ -65,6 +65,8 @@ class LeaseFencePersistenceTest {
                     }
                 }
             }
+            // This minimal fixture loads individual DDL scripts. The v16 migration is Java-based.
+            sql.execute("ALTER TABLE sentinel_channel_presence ADD COLUMN pending_status VARCHAR(1024)");
         }
         Configuration cfg = new Configuration(new Environment("fencing", new JdbcTransactionFactory(),
                 new UnpooledDataSource(driver, url, null, null)));

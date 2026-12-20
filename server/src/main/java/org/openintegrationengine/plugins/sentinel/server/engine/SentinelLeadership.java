@@ -529,7 +529,8 @@ public final class SentinelLeadership {
             return;
         }
         if (NodeLeaseRepository.refreshNodePresence(PRESENCE_LEASE_NAME, NODE_ID, LEASE_SECONDS,
-                inventory, () -> isCurrentGeneration(generation))) {
+                inventory, () -> PendingConnectorObservations.snapshotForPresence(inventory),
+                () -> isCurrentGeneration(generation))) {
             releasePresenceWrittenByStalePass(generation);
         }
     }
