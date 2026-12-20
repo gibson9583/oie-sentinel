@@ -23,12 +23,17 @@ public final class PendingConnectorObservations {
     private static final Logger log = LoggerFactory.getLogger(PendingConnectorObservations.class);
     private record Identity(String channelId, int metadataId) { }
     /** The row's changedTime is the onset; observedThrough orders later callbacks. */
-    record PendingObservation(ConnectorStatusEvent row, Instant observedThrough) { }
+    record PendingObservation(ConnectorStatusEvent row, Instant observedThrough,
+                              long pendingSince, boolean failed) { }
+    // A normal dispatch interval should not withdraw health for every connector
+    // on a busy node. A failed write or a stalled writer must still do so.
+    private static final long STALL_NANOS = TimeUnit.SECONDS.toNanos(5);
     private static final ConcurrentHashMap<Identity, PendingObservation> pending = new ConcurrentHashMap<>();
     private static final ReentrantLock writer = new ReentrantLock();
     private static final Object retryWorkerLock = new Object();
     private static ExecutorService retryExecutor;
     private static boolean retryInFlight;
+    private static boolean retryRequested;
     private PendingConnectorObservations() { }
 
     /**
@@ -36,10 +41,8 @@ public final class PendingConnectorObservations {
      * newly registered listener must retain events before the first heartbeat.
      * The predicate only reads that listener's retirement flag.
      */
-    static void observe(ConnectorStatusEvent row, long generation, BooleanSupplier acceptingObservations) {
+    static void observe(ConnectorStatusEvent row, BooleanSupplier acceptingObservations) {
         Identity key = new Identity(row.getChannelId(), row.getMetadataId());
-        boolean alreadyPending = pending.containsKey(key);
-        boolean[] admitted = { false };
         // The same per-identity operation also publishes committed state below.
         // No JDBC or engine inventory reads are allowed inside it: new events
         // must still be admitted while the single writer is blocked.
@@ -48,19 +51,19 @@ public final class PendingConnectorObservations {
             // publication. Checking only before compute could clobber a newer
             // listener's observation after waiting for this connector's lock.
             if (!acceptingObservations.getAsBoolean()) return prior;
-            admitted[0] = true;
             CollectorState collector = CollectorState.getInstance();
             CollectorState.ConnectorState committed = collector.getConnectorState(key.channelId(), key.metadataId());
             if (committed != null && (!row.getDeploymentTime().equals(committed.deploymentTime)
                     || committed.since == null || committed.since.isBefore(row.getDeploymentTime()))) {
                 committed = null;
             }
-            if (prior != null && prior.row().getDeploymentTime().equals(row.getDeploymentTime())) {
+            boolean sameDeployment = prior != null && prior.row().getDeploymentTime().equals(row.getDeploymentTime());
+            if (sameDeployment) {
                 if (prior.observedThrough().isAfter(row.getChangedTime())) return prior;
                 if (prior.row().getNewState().equals(row.getNewState())) {
                     // Keep the original continuous-state onset, but remember
                     // this newer observation so delayed different states lose.
-                    return new PendingObservation(prior.row(), row.getChangedTime());
+                    return new PendingObservation(prior.row(), row.getChangedTime(), prior.pendingSince(), prior.failed());
                 }
             } else if (committed != null) {
                 if (committed.observedThrough != null && committed.observedThrough.isAfter(row.getChangedTime())) {
@@ -73,21 +76,16 @@ public final class PendingConnectorObservations {
                 }
             }
             row.setPreviousState(committed != null ? committed.state.name() : null);
-            return new PendingObservation(row, row.getChangedTime());
+            // Churn must not restart the stall clock or bypass failure backoff.
+            return new PendingObservation(row, row.getChangedTime(),
+                    sameDeployment ? prior.pendingSince() : System.nanoTime(), sameDeployment && prior.failed());
         });
-        if (!admitted[0]) return;
-        // New pending identities also prune while JDBC is blocked. Do this
-        // after admission so steady committed callbacks do not scan every
-        // other pending connector just to discover they are duplicates.
-        if (!alreadyPending && pending.containsKey(key)) pruneObsolete(acceptingObservations);
-        // A callback admitted before heartbeat startup may retain its intent
-        // for the new heartbeat, but must not borrow that lifecycle to flush.
-        flush(key, generation);
     }
 
-    private static void pruneObsolete(BooleanSupplier acceptingObservations) {
+    /** Retire obsolete identities even when the writer is stuck in JDBC. */
+    static void pruneObsolete(long generation) {
         for (var entry : pending.entrySet()) {
-            if (!acceptingObservations.getAsBoolean()) return;
+            if (!SentinelLeadership.isConnectorObservationGenerationCurrent(generation)) return;
             try {
                 Channel current = ControllerFactory.getFactory().createEngineController()
                         .getDeployedChannel(entry.getKey().channelId());
@@ -96,7 +94,8 @@ public final class PendingConnectorObservations {
                         || (current.getMetaDataIds() != null
                         && !current.getMetaDataIds().contains(entry.getKey().metadataId()))) {
                     pending.computeIfPresent(entry.getKey(), (ignored, latest) ->
-                            acceptingObservations.getAsBoolean() && latest == entry.getValue() ? null : latest);
+                            SentinelLeadership.isConnectorObservationGenerationCurrent(generation)
+                                    && latest == entry.getValue() ? null : latest);
                 }
             } catch (Exception uncertainInventory) {
                 // Keep an uncertain observation; retry after inventory recovers.
@@ -109,12 +108,21 @@ public final class PendingConnectorObservations {
         return pending.containsKey(new Identity(channelId, metadataId));
     }
 
-    static boolean hasPending() { return !pending.isEmpty(); }
+    static boolean hasUnhealthyObservations() {
+        long now = System.nanoTime();
+        for (PendingObservation observation : pending.values()) {
+            if (observation.failed() || now - observation.pendingSince() >= STALL_NANOS) return true;
+        }
+        return false;
+    }
 
     /** One worker and no queued retries, including while an old lifecycle's JDBC call is stuck. */
-    static void requestFlush(long generation) {
+    static void requestFlush(long generation, boolean retryFailures) {
         synchronized (retryWorkerLock) {
-            if (!hasPending() || !SentinelLeadership.isConnectorObservationGenerationCurrent(generation)) return;
+            if (pending.isEmpty() || !SentinelLeadership.isConnectorObservationGenerationCurrent(generation)) return;
+            // A heartbeat can land mid-pass. Carry its retry request to the
+            // next available tick without queuing work behind a blocked writer.
+            retryRequested |= retryFailures;
             if (retryExecutor != null && retryExecutor.isShutdown() && !retryExecutor.isTerminated()) return;
             if (retryInFlight) return;
             if (retryExecutor == null || retryExecutor.isTerminated()) {
@@ -125,15 +133,17 @@ public final class PendingConnectorObservations {
                             return thread;
                         });
             }
+            boolean includeFailures = retryRequested;
             retryInFlight = true;
             try {
                 retryExecutor.execute(() -> {
                     try {
-                        flush(null, generation);
+                        flush(generation, includeFailures);
                     } finally {
                         synchronized (retryWorkerLock) { retryInFlight = false; }
                     }
                 });
+                retryRequested = false;
             } catch (RejectedExecutionException busyOrStopped) {
                 // A prior task may be leaving the executor after clearing its flag.
                 // The pending map retains the work for a later heartbeat.
@@ -144,6 +154,7 @@ public final class PendingConnectorObservations {
 
     static void stopRetryWorker() {
         synchronized (retryWorkerLock) {
+            retryRequested = false;
             if (retryExecutor != null) retryExecutor.shutdownNow();
             // Keep the executor until it terminates: interrupt-insensitive JDBC
             // must not accumulate one blocked worker on each plugin restart.
@@ -157,24 +168,17 @@ public final class PendingConnectorObservations {
      * writer may persist rows, while new events can replace a blocked write's
      * pending value. Compare-and-remove cannot discard that newer observation.
      */
-    static void flush() { flush(null); }
+    static void flush() { flush(SentinelLeadership.connectorObservationGeneration(), true); }
 
-    private static void flush(Identity only) {
-        flush(only, SentinelLeadership.connectorObservationGeneration());
-    }
-
-    private static void flush(Identity only, long generation) {
+    private static void flush(long generation, boolean retryFailures) {
         if (!SentinelLeadership.isConnectorObservationGenerationCurrent(generation)) return;
         if (pending.isEmpty() || !writer.tryLock()) return;
         try {
-            PendingObservation selected = only == null ? null : pending.get(only);
-            if (only != null && selected == null) return;
-            var entries = only == null ? pending.entrySet()
-                    : java.util.Set.of(java.util.Map.entry(only, selected));
-            for (var entry : entries) {
+            for (var entry : pending.entrySet()) {
                 if (!SentinelLeadership.isConnectorObservationGenerationCurrent(generation)) return;
                 Identity key = entry.getKey();
                 PendingObservation observation = entry.getValue();
+                if (observation.failed() && !retryFailures) continue;
                 ConnectorStatusEvent row = observation.row();
                 try {
                     Channel channel = ControllerFactory.getFactory().createEngineController()
@@ -206,10 +210,19 @@ public final class PendingConnectorObservations {
                                     ConnectionStatusEventType.valueOf(row.getNewState()), row.getChangedTime(),
                                     row.getDeploymentTime(), observedThrough);
                             CollectorState.getInstance().recordConnectorEvent(Instant.now());
-                            return sameTransition ? null : latest;
+                            if (sameTransition || latest == null) return null;
+                            if (!latest.row().getDeploymentTime().equals(row.getDeploymentTime())) return latest;
+                            // A different transition arrived during JDBC. The writer
+                            // made progress, but the replacement still needs a commit.
+                            latest.row().setPreviousState(row.getNewState());
+                            return new PendingObservation(latest.row(), latest.observedThrough(), System.nanoTime(), false);
                         });
                     });
                 } catch (Exception failure) {
+                    pending.computeIfPresent(key, (ignored, latest) ->
+                            latest.row().getDeploymentTime().equals(row.getDeploymentTime())
+                                    ? new PendingObservation(latest.row(), latest.observedThrough(), latest.pendingSince(), true)
+                                    : latest);
                     log.warn("Connector observation for {}/{} remains pending; heartbeat will retry",
                             key.channelId(), key.metadataId(), failure);
                 }

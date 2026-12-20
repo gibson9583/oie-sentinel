@@ -305,6 +305,10 @@ public final class SentinelLeadership {
 
         heartbeat(generation);
 
+        // This timer only signals the single writer. Status inserts never run on
+        // the leadership thread or the engine's status consumer.
+        executor.scheduleWithFixedDelay(() -> PendingConnectorObservations.requestFlush(generation, false),
+                250, 250, TimeUnit.MILLISECONDS);
         executor.scheduleAtFixedRate(() -> heartbeat(generation),
                 HEARTBEAT_SECONDS, HEARTBEAT_SECONDS, TimeUnit.SECONDS);
     }
@@ -447,8 +451,9 @@ public final class SentinelLeadership {
             // and auto-resolve its incident after a presence lease expires.
             heartbeatNodePresence(databaseNow, generation);
             if (!isCurrentGeneration(generation)) return;
+            PendingConnectorObservations.pruneObsolete(generation);
             heartbeatObservationHealth(generation);
-            PendingConnectorObservations.requestFlush(generation);
+            PendingConnectorObservations.requestFlush(generation, true);
             if (!isCurrentGeneration(generation)) {
                 return;
             }
@@ -528,10 +533,10 @@ public final class SentinelLeadership {
         }
     }
 
-    /** Publish health only after retry completion, without removing deployment presence. */
+    /** Withdraw health on failed or stalled writes without removing deployment presence. */
     private static void heartbeatObservationHealth(long generation) {
         if (!isCurrentGeneration(generation)) return;
-        if (PendingConnectorObservations.hasPending()) {
+        if (PendingConnectorObservations.hasUnhealthyObservations()) {
             NodeLease health = NodeLeaseRepository.getNodeLease(OBSERVATION_LEASE_NAME);
             if (!isCurrentGeneration(generation)) return;
             if (health != null && NODE_ID.equals(health.getNodeId()) && health.getLeaseEpoch() != null) {
@@ -540,7 +545,7 @@ public final class SentinelLeadership {
             return;
         }
         if (NodeLeaseRepository.refreshObservationHealth(OBSERVATION_LEASE_NAME, NODE_ID, LEASE_SECONDS,
-                () -> isCurrentGeneration(generation) && !PendingConnectorObservations.hasPending())) {
+                () -> isCurrentGeneration(generation) && !PendingConnectorObservations.hasUnhealthyObservations())) {
             releasePresenceWrittenByStalePass(generation);
         }
     }

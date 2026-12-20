@@ -62,6 +62,20 @@ class ConnectorObservationRetryTest {
         var retryInFlight = PendingConnectorObservations.class.getDeclaredField("retryInFlight");
         retryInFlight.setAccessible(true); retryInFlight.setBoolean(null, originalRetryInFlight);
     }
+    @Test void tcpBurstCoalescesBeforeTheWriterRuns() {
+        for (int i = 0; i < 100; i++) {
+            listener.processEvent(event(ConnectionStatusEventType.RECEIVING, 1));
+            listener.processEvent(event(ConnectionStatusEventType.IDLE, 1));
+        }
+        repository.verifyNoInteractions();
+        assertTrue(PendingConnectorObservations.isPending(ID, 0));
+        assertFalse(PendingConnectorObservations.hasUnhealthyObservations());
+        PendingConnectorObservations.requestFlush(SentinelLeadership.connectorObservationGeneration(), false);
+        scheduledRetries.remove().run();
+        assertEquals(List.of("IDLE"), saved.stream().map(row -> row.getNewState()).toList());
+        assertFalse(PendingConnectorObservations.isPending(ID, 0));
+    }
+
     @Test void singleLostTransitionIsRetriedWithoutEngineRedeliveryAndDirtyStateIsUnknown() {
         emit(ConnectionStatusEventType.CONNECTED, 90); fail = true; emit(ConnectionStatusEventType.DISCONNECTED, 60);
         assertEquals(1, saved.size()); assertTrue(PendingConnectorObservations.isPending(ID, 0));
@@ -117,8 +131,7 @@ class ConnectorObservationRetryTest {
                 var newer = new org.openintegrationengine.plugins.sentinel.shared.model.ConnectorStatusEvent();
                 newer.setChannelId(ID); newer.setMetadataId(0); newer.setNodeId(SentinelLeadership.nodeId());
                 newer.setChangedTime(now.minusSeconds(10)); newer.setDeploymentTime(deployed); newer.setNewState("CONNECTED");
-                long generation = SentinelLeadership.connectorObservationGeneration();
-                Thread arrival = new Thread(() -> PendingConnectorObservations.observe(newer, generation, () -> true),
+                Thread arrival = new Thread(() -> PendingConnectorObservations.observe(newer, () -> true),
                         "sentinel-observation-race-test");
                 arrival.start(); arrival.join(2000); assertFalse(arrival.isAlive());
             }
@@ -156,7 +169,11 @@ class ConnectorObservationRetryTest {
             fail = false;
             SentinelLeadership.heartbeat(998L); assertTrue(saved.isEmpty(), "stopped generation cannot retry");
             assertTrue(scheduledRetries.isEmpty());
-            SentinelLeadership.heartbeat(999L); assertTrue(saved.isEmpty(), "heartbeat only schedules retry");
+            PendingConnectorObservations.requestFlush(999L, false);
+            SentinelLeadership.heartbeat(999L); // retry requested while the ordinary pass is in flight
+            assertEquals(1, scheduledRetries.size()); scheduledRetries.remove().run();
+            assertTrue(saved.isEmpty(), "fast passes must not hammer a failed write");
+            PendingConnectorObservations.requestFlush(999L, false);
             assertEquals(1, scheduledRetries.size()); scheduledRetries.remove().run();
             assertEquals(1, saved.size());
             SentinelLeadership.heartbeat(999L);
@@ -177,12 +194,12 @@ class ConnectorObservationRetryTest {
         var generation = SentinelLeadership.class.getDeclaredField("lifecycleGeneration");
         generation.setAccessible(true); long original = generation.getLong(null);
         try {
-            PendingConnectorObservations.requestFlush(original);
+            PendingConnectorObservations.requestFlush(original, true);
             assertEquals(1, scheduledRetries.size());
             generation.setLong(null, original + 1);
             scheduledRetries.remove().run();
             assertTrue(saved.isEmpty()); assertTrue(PendingConnectorObservations.isPending(ID, 0));
-            PendingConnectorObservations.requestFlush(original + 1);
+            PendingConnectorObservations.requestFlush(original + 1, true);
             assertEquals(1, scheduledRetries.size()); scheduledRetries.remove().run();
             assertEquals(1, saved.size()); assertFalse(PendingConnectorObservations.isPending(ID, 0));
         } finally { generation.setLong(null, original); }
@@ -248,7 +265,10 @@ class ConnectorObservationRetryTest {
         }
     }
 
-    private void emit(ConnectionStatusEventType state, long age) { listener.processEvent(event(state, age)); }
+    private void emit(ConnectionStatusEventType state, long age) {
+        listener.processEvent(event(state, age));
+        PendingConnectorObservations.flush();
+    }
     private ConnectionStatusEvent event(ConnectionStatusEventType state, long age) {
         ConnectionStatusEvent event = mock(ConnectionStatusEvent.class); when(event.getChannelId()).thenReturn(ID);
         when(event.getMetaDataId()).thenReturn(0); when(event.getState()).thenReturn(state);

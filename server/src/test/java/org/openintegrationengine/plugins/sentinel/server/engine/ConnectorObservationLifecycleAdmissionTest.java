@@ -411,6 +411,7 @@ class ConnectorObservationLifecycleAdmissionTest {
         when(event.getState()).thenReturn(state);
         when(event.getDateTime()).thenReturn(now.minusSeconds(age).toEpochMilli());
         listener.processEvent(event);
+        if (Thread.currentThread() != oldConsumer) PendingConnectorObservations.flush();
     }
 
     private static Field field(Class<?> type, String name) throws Exception {

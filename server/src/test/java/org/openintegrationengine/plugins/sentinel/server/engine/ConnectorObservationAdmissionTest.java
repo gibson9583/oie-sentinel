@@ -237,5 +237,6 @@ class ConnectorObservationAdmissionTest {
         when(event.getChannelId()).thenReturn(ID); when(event.getMetaDataId()).thenReturn(0);
         when(event.getState()).thenReturn(state); when(event.getDateTime()).thenReturn(now.minusSeconds(age).toEpochMilli());
         listener.processEvent(event);
+        PendingConnectorObservations.flush();
     }
 }

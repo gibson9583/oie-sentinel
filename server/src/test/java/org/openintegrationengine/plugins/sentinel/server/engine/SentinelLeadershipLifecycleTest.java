@@ -265,12 +265,12 @@ class SentinelLeadershipLifecycleTest {
         leases.when(NodeLeaseRepository::getDatabaseTime).thenReturn(Instant.EPOCH);
         try (MockedStatic<PendingConnectorObservations> pending = Mockito.mockStatic(PendingConnectorObservations.class)) {
             java.util.concurrent.atomic.AtomicBoolean dirty = new java.util.concurrent.atomic.AtomicBoolean();
-            pending.when(PendingConnectorObservations::hasPending).thenAnswer(call -> dirty.get());
+            pending.when(PendingConnectorObservations::hasUnhealthyObservations).thenAnswer(call -> dirty.get());
             leases.when(() -> NodeLeaseRepository.refreshObservationHealth(anyString(), anyString(), eq(90),
                     any(BooleanSupplier.class))).thenAnswer(call -> {
                         BooleanSupplier current = call.getArgument(3);
                         assertTrue(current.getAsBoolean()); dirty.set(true);
-                        assertFalse(current.getAsBoolean(), "new pending event must roll back health publication");
+                        assertFalse(current.getAsBoolean(), "newly unhealthy observations must roll back health publication");
                         return false;
                     });
             SentinelLeadership.heartbeat(470L);

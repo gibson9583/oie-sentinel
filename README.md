@@ -44,6 +44,15 @@ A **Connection status** monitor evaluates deployed connectors, including paused 
 channels deployed only on another live cluster node. Missing observations remain insufficient data
 until the deployment inventory and connector state can be established.
 
+Sentinel keeps the latest pending state per connector. A background writer checks for changes
+every 250 ms, so slow database writes do not block the engine's status listener. Short-lived
+intermediate states can be coalesced before persistence. Returning to a previous state starts
+a new duration interval. The listener warns at most once a minute if it falls 10 seconds behind.
+
+Each heartbeat checks for failed writes or connectors waiting at least five seconds for writer
+progress. Either condition suspends trust in that node's observations until a healthy heartbeat.
+Deployment presence stays active so missing data cannot resolve an incident.
+
 A **Channel state** monitor watches the state itself, so it is resolved against every channel in
 scope whatever state it is in. It defaults to the resting states — `STOPPED`, `PAUSED`,
 `UNDEPLOYED` — the ones a channel does not leave on its own. The transitional states (`STARTING`,

@@ -83,7 +83,7 @@ class ConnectorObservationHealthPersistenceTest {
         ControllerFactory factory = mock(ControllerFactory.class); when(factory.createEngineController()).thenReturn(engine);
         mockStaticOwned(ControllerFactory.class).when(ControllerFactory::getFactory).thenReturn(factory);
         pending = mockStaticOwned(PendingConnectorObservations.class);
-        pending.when(PendingConnectorObservations::hasPending).thenAnswer(i -> dirty.get());
+        pending.when(PendingConnectorObservations::hasUnhealthyObservations).thenAnswer(i -> dirty.get());
         // The evaluator has no local pending hint, as on a different cluster
         // node. Its only confidence signal is the durable health lease.
 
