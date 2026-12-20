@@ -24,6 +24,7 @@ import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
 import org.apache.ibatis.type.JdbcType;
 import org.junit.jupiter.api.*;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.openintegrationengine.plugins.sentinel.server.alert.*;
@@ -249,6 +250,49 @@ class ConnectorRetryWorkerPersistenceTest {
         assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(incident).getStatus());
         dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), times(1));
 
+        SentinelLeadership.heartbeat(generation());
+        assertNull(NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get(node).pendingStatus());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,false", "false,true", "true,false", "true,true"})
+    void peerSeesDisconnectAdmittedDuringHeartbeat(boolean expireHealth, boolean afterPresence) throws Exception {
+        Long incident = openIncidentWithUnevaluatedRecovery();
+        String node = SentinelLeadership.nodeId();
+        if (expireHealth) {
+            try (Connection c = DriverManager.getConnection(url); Statement sql = c.createStatement()) {
+                assertEquals(1, sql.executeUpdate("UPDATE sentinel_node_lease SET expires_time = "
+                        + "TIMESTAMP('2000-01-01 00:00:00') WHERE lease_name LIKE 'sentinel-observation-%'"));
+            }
+        }
+        try (var admissions = mockStatic(PendingConnectorObservations.class, CALLS_REAL_METHODS);
+                var leases = mockStatic(NodeLeaseRepository.class, CALLS_REAL_METHODS)) {
+            if (!afterPresence) {
+                admissions.when(() -> PendingConnectorObservations.snapshotForPresence(any())).thenAnswer(call -> {
+                    Object snapshot = call.callRealMethod();
+                    startBlockedHeartbeatWrite(row(node, "DISCONNECTED", 0));
+                    return snapshot;
+                }).thenCallRealMethod();
+            }
+            leases.when(() -> NodeLeaseRepository.refreshNodePresence(anyString(), anyString(), anyInt(),
+                    any(), any(), any())).thenAnswer(call -> {
+                Object result = call.callRealMethod();
+                if (afterPresence) {
+                    startBlockedHeartbeatWrite(row(node, "DISCONNECTED", 0));
+                } else if (!expireHealth) {
+                    // A peer may read the new presence with the prior, still-live health lease.
+                    assertPeerRetainsIncident(incident);
+                }
+                return result;
+            });
+            SentinelLeadership.heartbeat(generation());
+        }
+        assertPeerRetainsIncident(incident);
+        var deployment = NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get(node);
+        assertTrue(deployment.observationHealthy(), "fresh work must not suppress unrelated connectors");
+        assertTrue(deployment.pendingStatus().contains("DISCONNECTED"));
+        release.countDown();
+        awaitRetryComplete();
         SentinelLeadership.heartbeat(generation());
         assertNull(NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get(node).pendingStatus());
     }

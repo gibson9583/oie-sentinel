@@ -164,7 +164,7 @@ class ConnectorObservationRetryTest {
             leases.verify(() -> NodeLeaseRepository.refreshNodePresence(anyString(), anyString(), anyInt(),
                     any(), any(), any(java.util.function.BooleanSupplier.class)));
             leases.verify(() -> NodeLeaseRepository.refreshObservationHealth(anyString(), anyString(), anyInt(),
-                    any(java.util.function.BooleanSupplier.class)), never());
+                    any(java.util.function.BooleanSupplier.class), any()), never());
             assertEquals(1, scheduledRetries.size()); scheduledRetries.remove().run();
             assertTrue(saved.isEmpty(), "failed background retry retains pending state");
             fail = false;
@@ -181,7 +181,7 @@ class ConnectorObservationRetryTest {
             leases.verify(() -> NodeLeaseRepository.refreshNodePresence(anyString(), anyString(), eq(90),
                     any(), any(), any(java.util.function.BooleanSupplier.class)), times(3));
             leases.verify(() -> NodeLeaseRepository.refreshObservationHealth(anyString(), anyString(), eq(90),
-                    any(java.util.function.BooleanSupplier.class)));
+                    any(java.util.function.BooleanSupplier.class), any()));
         } finally {
             for (var entry : original.entrySet()) {
                 var field = SentinelLeadership.class.getDeclaredField(entry.getKey()); field.setAccessible(true);

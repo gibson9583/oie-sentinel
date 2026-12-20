@@ -248,6 +248,24 @@ class LeaseFencePersistenceTest {
     }
 
     @Test
+    void canceledHealthRenewalRollsBackLatePendingSummaryWithLease() {
+        assertTrue(NodeLeaseRepository.refreshNodePresence("sentinel-presence-a", "node-a", 90,
+                Map.of(CHANNEL, new NodeLeaseRepository.ChannelDeployment(Set.of(0), Instant.EPOCH)), () -> true));
+        var disconnect = new NodeLeaseRepository.PendingConnectorStatus(
+                new NodeLeaseRepository.ConnectorStatusOnset("DISCONNECTED", Instant.EPOCH), null);
+        var current = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var observations = new NodeLeaseRepository.PendingPublication(() -> {
+            current.set(false);
+            return Map.of(CHANNEL, Map.of(0, disconnect));
+        });
+        assertFalse(NodeLeaseRepository.refreshObservationHealth("sentinel-observation-a", "node-a", 90,
+                current::get, observations));
+        var deployment = NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get("node-a");
+        assertFalse(deployment.observationHealthy());
+        assertNull(deployment.pendingStatus());
+    }
+
+    @Test
     void canceledPublicationRetainsPreviousInventoryAndAnExplicitEmptySnapshotRemovesIt() {
         assertTrue(NodeLeaseRepository.refreshNodePresence("sentinel-presence-a", "node-a", 90,
                 Map.of(CHANNEL, new NodeLeaseRepository.ChannelDeployment(Set.of(0, 1), Instant.EPOCH)), () -> true));

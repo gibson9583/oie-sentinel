@@ -213,18 +213,18 @@ public final class NodeLeaseRepository {
      */
     public static boolean refreshNodePresence(String leaseName, String nodeId, int leaseSeconds,
             Map<String, ChannelDeployment> deployedChannels, BooleanSupplier stillCurrent) {
-        return refreshNodePresence(leaseName, nodeId, leaseSeconds, deployedChannels, Map::of, stillCurrent);
+        return refreshNodePresence(leaseName, nodeId, leaseSeconds, deployedChannels, new PendingPublication(Map::of), stillCurrent);
     }
 
     public static boolean refreshNodePresence(String leaseName, String nodeId, int leaseSeconds,
             Map<String, ChannelDeployment> deployedChannels,
-            Supplier<Map<String, Map<Integer, PendingConnectorStatus>>> capturePending,
+            PendingPublication observations,
             BooleanSupplier stillCurrent) {
         Map<String, ChannelDeployment> channels = Map.copyOf(deployedChannels);
         return refreshOwnedLease(leaseName, nodeId, leaseSeconds, stillCurrent, session -> {
             session.delete(stmt("deleteChannelPresenceByNode"), Map.of("nodeId", nodeId));
             // Sample after acquiring the lease lock so lock contention does not age the summary.
-            Map<String, Map<Integer, PendingConnectorStatus>> pending = capturePending.get();
+            Map<String, Map<Integer, PendingConnectorStatus>> pending = observations.capture();
             for (Map.Entry<String, ChannelDeployment> channel : channels.entrySet()) {
                 Map<Integer, PendingConnectorStatus> statuses = pending.getOrDefault(channel.getKey(), Map.of());
                 for (Integer metadataId : channel.getValue().metadataIds()) {
@@ -238,18 +238,61 @@ public final class NodeLeaseRepository {
                     session.insert(stmt("insertChannelPresence"), params);
                 }
             }
-        });
+        }, observations);
+    }
+
+    /** One heartbeat's pending summaries, shared by its presence and health transactions only. */
+    public static final class PendingPublication {
+        private final Supplier<Map<String, Map<Integer, PendingConnectorStatus>>> source;
+        private final Map<String, Map<Integer, PendingConnectorStatus>> published = new HashMap<>();
+
+        public PendingPublication(Supplier<Map<String, Map<Integer, PendingConnectorStatus>>> source) {
+            this.source = source;
+        }
+
+        private Map<String, Map<Integer, PendingConnectorStatus>> capture() {
+            source.get().forEach((channel, statuses) -> published.put(channel, new HashMap<>(statuses)));
+            return published;
+        }
+
+        // Inventory inserts and lease locks can take time. Reconcile after the lease check
+        // in each transaction: an older health lease may still be live when presence commits.
+        // Completed writes are already durable; retaining their summaries until the next
+        // heartbeat is conservative. Never hold the listener or writer across JDBC.
+        private boolean reconcile(SqlSession session, String nodeId) {
+            boolean changed = false;
+            for (var channel : source.get().entrySet()) {
+                var prior = published.computeIfAbsent(channel.getKey(), ignored -> new HashMap<>());
+                for (var connector : channel.getValue().entrySet()) {
+                    var status = connector.getValue();
+                    if (status.equals(prior.get(connector.getKey()))) continue;
+                    int updated = session.update(stmt("updatePendingStatus"), Map.of(
+                            "nodeId", nodeId, "channelId", channel.getKey(), "metadataId", connector.getKey(),
+                            "pendingStatus", Json.write(status)));
+                    if (updated != 1) throw new IllegalStateException("Connector presence changed during heartbeat");
+                    prior.put(connector.getKey(), status);
+                    changed = true;
+                }
+            }
+            return changed;
+        }
     }
 
     /** Publishes observation health without mutating the node's deployment inventory. */
     public static boolean refreshObservationHealth(String leaseName, String nodeId, int leaseSeconds,
             BooleanSupplier stillCurrentAndHealthy) {
-        return refreshOwnedLease(leaseName, nodeId, leaseSeconds, stillCurrentAndHealthy, session -> { });
+        return refreshObservationHealth(leaseName, nodeId, leaseSeconds, stillCurrentAndHealthy,
+                new PendingPublication(Map::of));
+    }
+
+    public static boolean refreshObservationHealth(String leaseName, String nodeId, int leaseSeconds,
+            BooleanSupplier stillCurrentAndHealthy, PendingPublication observations) {
+        return refreshOwnedLease(leaseName, nodeId, leaseSeconds, stillCurrentAndHealthy, session -> { }, observations);
     }
 
     /** Renew/acquire a node-owned lease and atomically publish its associated state. */
     private static boolean refreshOwnedLease(String leaseName, String nodeId, int leaseSeconds,
-            BooleanSupplier stillCurrent, Consumer<SqlSession> publication) {
+            BooleanSupplier stillCurrent, Consumer<SqlSession> publication, PendingPublication observations) {
         SqlSession session = SqlConfig.getInstance().getSqlSessionManager().openSession(false);
         try {
             Map<String, Object> key = Map.of("leaseName", leaseName);
@@ -286,6 +329,14 @@ public final class NodeLeaseRepository {
             if (!stillCurrent.getAsBoolean()) {
                 session.rollback();
                 return false;
+            }
+            // Sample after the health check, which can itself overlap admissions.
+            if (observations.reconcile(session, nodeId)) {
+                requireFence(session, fence);
+                if (!stillCurrent.getAsBoolean()) {
+                    session.rollback();
+                    return false;
+                }
             }
             session.commit();
             return true;

@@ -835,6 +835,11 @@
                 #{pendingStatus,jdbcType=VARCHAR})
     </insert>
 
+    <update id="updatePendingStatus" parameterType="map">
+        UPDATE sentinel_channel_presence SET pending_status = #{pendingStatus,jdbcType=VARCHAR}
+        WHERE node_id = #{nodeId} AND channel_id = #{channelId} AND metadata_id = #{metadataId,jdbcType=INTEGER}
+    </update>
+
     <select id="listActiveDeployedChannelIds" resultType="string">
         SELECT DISTINCT presence.channel_id FROM sentinel_channel_presence presence
         INNER JOIN sentinel_node_lease lease ON lease.node_id = presence.node_id

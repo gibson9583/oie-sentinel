@@ -35,6 +35,11 @@ class ObservationHealthMapperContractTest {
         assertTrue(insertPresence.getSql().contains("pending_status"));
         assertTrue(insertPresence.getParameterMappings().stream().anyMatch(parameter ->
                 "pendingStatus".equals(parameter.getProperty()) && parameter.getJdbcType() == JdbcType.VARCHAR));
+        var update = configuration.getMappedStatement("Sentinel.updatePendingStatus").getBoundSql(Map.of());
+        assertEquals("UPDATE sentinel_channel_presence SET pending_status = ? "
+                + "WHERE node_id = ? AND channel_id = ? AND metadata_id = ?", update.getSql().replaceAll("\\s+", " "));
+        assertEquals(java.util.List.of("pendingStatus", "nodeId", "channelId", "metadataId"),
+                update.getParameterMappings().stream().map(parameter -> parameter.getProperty()).toList());
         var selectPresence = configuration.getMappedStatement("Sentinel.listActiveConnectorNodes");
         String inventory = selectPresence.getBoundSql(Map.of()).getSql();
         assertTrue(inventory.contains("presence.pending_status"));

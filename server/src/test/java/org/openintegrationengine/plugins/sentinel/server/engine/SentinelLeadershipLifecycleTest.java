@@ -231,7 +231,7 @@ class SentinelLeadershipLifecycleTest {
         setClaim(450L, null, 0L);
         leases.when(NodeLeaseRepository::getDatabaseTime).thenReturn(Instant.EPOCH);
         leases.when(() -> NodeLeaseRepository.refreshObservationHealth(anyString(), anyString(), eq(90),
-                any(BooleanSupplier.class))).thenAnswer(call -> {
+                any(BooleanSupplier.class), any())).thenAnswer(call -> {
                     BooleanSupplier current = call.getArgument(3);
                     assertTrue(current.getAsBoolean());
                     set("lifecycleGeneration", 451L);
@@ -250,7 +250,7 @@ class SentinelLeadershipLifecycleTest {
         leases.when(() -> NodeLeaseRepository.getNodeLease(argThat(
                 name -> name != null && name.startsWith("sentinel-observation-")))).thenReturn(health);
         leases.when(() -> NodeLeaseRepository.refreshObservationHealth(anyString(), anyString(), eq(90),
-                any(BooleanSupplier.class))).thenAnswer(call -> {
+                any(BooleanSupplier.class), any())).thenAnswer(call -> {
                     set("lifecycleGeneration", 461L); set("standingDown", true); return true;
                 });
         SentinelLeadership.heartbeat(460L);
@@ -267,7 +267,7 @@ class SentinelLeadershipLifecycleTest {
             java.util.concurrent.atomic.AtomicBoolean dirty = new java.util.concurrent.atomic.AtomicBoolean();
             pending.when(PendingConnectorObservations::hasUnhealthyObservations).thenAnswer(call -> dirty.get());
             leases.when(() -> NodeLeaseRepository.refreshObservationHealth(anyString(), anyString(), eq(90),
-                    any(BooleanSupplier.class))).thenAnswer(call -> {
+                    any(BooleanSupplier.class), any())).thenAnswer(call -> {
                         BooleanSupplier current = call.getArgument(3);
                         assertTrue(current.getAsBoolean()); dirty.set(true);
                         assertFalse(current.getAsBoolean(), "newly unhealthy observations must roll back health publication");

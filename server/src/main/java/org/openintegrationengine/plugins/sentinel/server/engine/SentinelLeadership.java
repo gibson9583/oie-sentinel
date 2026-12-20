@@ -450,10 +450,10 @@ public final class SentinelLeadership {
             // Runtime membership is independent of telemetry confidence. A
             // missing observation must never look like an undeployed channel
             // and auto-resolve its incident after a presence lease expires.
-            heartbeatNodePresence(databaseNow, generation);
+            var observations = heartbeatNodePresence(generation);
             if (!isCurrentGeneration(generation)) return;
             PendingConnectorObservations.pruneObsolete(generation);
-            heartbeatObservationHealth(generation);
+            heartbeatObservationHealth(generation, observations);
             PendingConnectorObservations.requestFlush(generation, true);
             if (!isCurrentGeneration(generation)) {
                 return;
@@ -503,7 +503,7 @@ public final class SentinelLeadership {
      * owns one presence row. A clean stop expires it immediately; a crash
      * removes the node from evaluation when the ordinary lease duration lapses.
      */
-    private static void heartbeatNodePresence(Instant databaseNow, long generation) {
+    private static NodeLeaseRepository.PendingPublication heartbeatNodePresence(long generation) {
         EngineController engine = ControllerFactory.getFactory().createEngineController();
         Set<String> deployed = engine.getDeployedIds();
         if (deployed == null) {
@@ -525,18 +525,19 @@ public final class SentinelLeadership {
         if (!deployed.equals(engine.getDeployedIds())) {
             throw new IllegalStateException("Deployment inventory changed while reading connector identities");
         }
-        if (!isCurrentGeneration(generation)) {
-            return;
-        }
-        if (NodeLeaseRepository.refreshNodePresence(PRESENCE_LEASE_NAME, NODE_ID, LEASE_SECONDS,
-                inventory, () -> PendingConnectorObservations.snapshotForPresence(inventory),
+        var observations = new NodeLeaseRepository.PendingPublication(
+                () -> PendingConnectorObservations.snapshotForPresence(inventory));
+        if (isCurrentGeneration(generation) && NodeLeaseRepository.refreshNodePresence(
+                PRESENCE_LEASE_NAME, NODE_ID, LEASE_SECONDS, inventory, observations,
                 () -> isCurrentGeneration(generation))) {
             releasePresenceWrittenByStalePass(generation);
         }
+        return observations;
     }
 
     /** Withdraw health on failed or stalled writes without removing deployment presence. */
-    private static void heartbeatObservationHealth(long generation) {
+    private static void heartbeatObservationHealth(long generation,
+            NodeLeaseRepository.PendingPublication observations) {
         if (!isCurrentGeneration(generation)) return;
         if (PendingConnectorObservations.hasUnhealthyObservations()) {
             NodeLease health = NodeLeaseRepository.getNodeLease(OBSERVATION_LEASE_NAME);
@@ -547,7 +548,7 @@ public final class SentinelLeadership {
             return;
         }
         if (NodeLeaseRepository.refreshObservationHealth(OBSERVATION_LEASE_NAME, NODE_ID, LEASE_SECONDS,
-                () -> isCurrentGeneration(generation) && !PendingConnectorObservations.hasUnhealthyObservations())) {
+                () -> isCurrentGeneration(generation) && !PendingConnectorObservations.hasUnhealthyObservations(), observations)) {
             releasePresenceWrittenByStalePass(generation);
         }
     }

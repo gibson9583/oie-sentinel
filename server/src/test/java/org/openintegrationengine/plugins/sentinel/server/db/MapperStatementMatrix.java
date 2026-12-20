@@ -689,7 +689,9 @@ final class MapperStatementMatrix {
                 String pendingStatus = "{\"state\":\"DISCONNECTED\"}";
                 session.insert("Sentinel.insertChannelPresence", Map.of("channelId", channelA,
                         "nodeId", "inventory-a", "metadataId", 1, "deployedTime", deployed,
-                        "pendingStatus", pendingStatus));
+                        "pendingStatus", "{}"));
+                assertEquals(1, session.update("Sentinel.updatePendingStatus", Map.of("channelId", channelA,
+                        "nodeId", "inventory-a", "metadataId", 1, "pendingStatus", pendingStatus)));
                 session.insert("Sentinel.insertChannelPresence", Map.of("channelId", channelA, "nodeId", "inventory-b", "metadataId", 2, "deployedTime", deployed));
                 assertEquals(java.util.Set.of("0/inventory-a", "1/inventory-a", "0/inventory-b", "2/inventory-b"),
                         connectorNodes(session, channelA), database.vendor() + " connector inventory lost runtime identities");
