@@ -1043,13 +1043,18 @@
         <result property="lease_name" column="lease_name" javaType="java.lang.String" />
     </resultMap>
 
-    <!-- Hold presence read locks through the join so a heartbeat cannot replace those rows mid-read. -->
+    <!-- Both heartbeat transactions lock their lease before updating connector rows.
+         Match that order under RS. A hash join could build its table from presence
+         first even with fixed join order, so probe presence by (node_id, channel_id)
+         with a nested loop after reading both leases. -->
     <select id="listActiveConnectorNodes" parameterType="map" resultMap="connectorPresenceResult">
         SELECT presence.metadata_id, presence.node_id, presence.deployed_time, presence.pending_status, observation.lease_name
-        FROM sentinel_channel_presence presence
-        INNER JOIN sentinel_node_lease lease ON lease.node_id = presence.node_id
-        LEFT JOIN sentinel_node_lease observation ON observation.node_id = presence.node_id
-          AND observation.lease_name LIKE 'sentinel-observation-%' AND observation.expires_time &gt; CURRENT_TIMESTAMP
+        FROM --DERBY-PROPERTIES joinOrder=FIXED
+            sentinel_node_lease lease
+            LEFT JOIN sentinel_node_lease observation ON observation.node_id = lease.node_id
+              AND observation.lease_name LIKE 'sentinel-observation-%' AND observation.expires_time &gt; CURRENT_TIMESTAMP
+            INNER JOIN sentinel_channel_presence presence --DERBY-PROPERTIES joinStrategy=NESTEDLOOP
+              ON presence.node_id = lease.node_id
         WHERE presence.channel_id = #{channelId}
           AND lease.lease_name LIKE 'sentinel-presence-%' AND lease.expires_time &gt; CURRENT_TIMESTAMP
         WITH RS

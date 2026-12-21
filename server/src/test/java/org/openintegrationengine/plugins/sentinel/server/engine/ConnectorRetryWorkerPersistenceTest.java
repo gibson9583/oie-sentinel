@@ -745,6 +745,43 @@ class ConnectorRetryWorkerPersistenceTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void peerRetainsIncidentWhenDisconnectArrivesDuringRecoveryPublication(boolean failLookup) throws Exception {
+        Long incident = openIncident(false);
+        String node = SentinelLeadership.nodeId();
+        startBlockedHeartbeatWrite(row(node, "IDLE", 30));
+        SentinelLeadership.heartbeat(generation());
+        var deployment = NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get(node);
+        assertTrue(deployment.observationHealthy());
+        assertTrue(deployment.pendingStatus().contains("IDLE"));
+
+        // The writer has already checked deployment before INSERT. Admit the next
+        // transition during its second check, after commit and before cache publication.
+        var disconnect = row(node, "DISCONNECTED", 10);
+        Channel channel = engine.getDeployedChannel(CHANNEL);
+        when(engine.getDeployedChannel(CHANNEL)).thenAnswer(call -> {
+            PendingConnectorObservations.observe(disconnect, () -> true);
+            if (failLookup) throw new IllegalStateException("deployment lookup unavailable");
+            return channel;
+        }).thenReturn(channel);
+        release.countDown();
+        ownedWorker.submit(() -> { }).get(3, TimeUnit.SECONDS);
+
+        var durable = ConnectorStatusRepository.listLatestConnectorStatusEvents(CHANNEL).get(0);
+        assertEquals("IDLE", durable.getNewState());
+        assertEquals("DISCONNECTED", PendingConnectorObservations.pendingState(CHANNEL, 0).state());
+        assertPeerRetainsIncident(incident);
+        assertEquals(new NodeLeaseRepository.ConnectorStatusOnset("DISCONNECTED", disconnect.getChangedTime()),
+                Json.read(durable.writeConfirmation(), NodeLeaseRepository.ConnectorStatusOnset.class));
+
+        PendingConnectorObservations.flush();
+        SentinelLeadership.heartbeat(generation());
+        evaluateAsPeer();
+        assertEquals(incident, TriggerStateRepository.getTriggerState(monitor.getId(), CHANNEL, 0).getOpenAlertEventId());
+        dispatch.verify(() -> ActionDispatcher.onAlertOpened(any(), any()), never());
+    }
+
+    @ParameterizedTest
     @ValueSource(ints = {0, 101})
     void peerAllowsEarlierDurableIdleDuringAdjacentSafeTraffic(int offsetMillis) throws Exception {
         Long incident = openIncident(false);

@@ -48,7 +48,12 @@ class ObservationHealthMapperContractTest {
         int where = inventory.indexOf("WHERE");
         assertTrue(observationJoin >= 0 && where > observationJoin);
         String healthJoin = inventory.substring(observationJoin, where);
-        assertTrue(healthJoin.contains("observation.node_id = presence.node_id"));
+        if (vendor.equals("derby")) {
+            assertTrue(healthJoin.contains("observation.node_id = lease.node_id"));
+            assertTrue(healthJoin.contains("presence.node_id = lease.node_id"));
+        } else {
+            assertTrue(healthJoin.contains("observation.node_id = presence.node_id"));
+        }
         assertTrue(healthJoin.contains("observation.lease_name LIKE 'sentinel-observation-%'"));
         assertTrue(healthJoin.contains("observation.expires_time >") && healthJoin.contains(clock));
         assertFalse(inventory.substring(where).contains("observation."));

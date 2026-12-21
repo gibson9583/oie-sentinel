@@ -12,6 +12,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
@@ -341,7 +342,8 @@ public final class PendingConnectorObservations {
                 PendingObservation observation = selectWrite(key, retryFailures);
                 if (observation == null) continue;
                 ConnectorStatusEvent row = observation.row();
-                WriteConfirmation confirmation = null;
+                boolean committed = false;
+                var published = new AtomicReference<WriteConfirmation>();
                 try {
                     Channel channel = ControllerFactory.getFactory().createEngineController()
                             .getDeployedChannel(key.channelId());
@@ -354,12 +356,7 @@ public final class PendingConnectorObservations {
                         ConnectorStatusRepository.markUnconfirmed(row);
                         ConnectorStatusRepository.insertConnectorStatusEvent(row);
                     }
-                    // Observe after the INSERT's commit, including admissions during JDBC commit.
-                    PendingObservation latest = pending.get(key);
-                    ConnectorStatusOnset replacement = latest != null && latest.row() != row
-                            && row.getDeploymentTime().equals(latest.row().getDeploymentTime())
-                            ? onset(latest.row()) : null;
-                    confirmation = new WriteConfirmation(row, replacement);
+                    committed = true;
                     SentinelLeadership.publishConnectorObservation(generation, () -> {
                         Channel current = ControllerFactory.getFactory().createEngineController()
                                 .getDeployedChannel(key.channelId());
@@ -368,7 +365,7 @@ public final class PendingConnectorObservations {
                             return;
                         }
                         if (current.getDeployDate() == null || current.getMetaDataIds() == null) return;
-                        pending.compute(key, (ignored, currentPending) -> {
+                        PendingObservation remaining = pending.compute(key, (ignored, currentPending) -> {
                             // Same-state observations admitted during the write
                             // share its row, so no duplicate INSERT is needed.
                             boolean sameTransition = currentPending != null && currentPending.row() == row;
@@ -384,6 +381,9 @@ public final class PendingConnectorObservations {
                             currentPending.row().setPreviousState(row.getNewState());
                             return new PendingObservation(currentPending.row(), currentPending.observedThrough(), System.nanoTime(), false);
                         });
+                        // Confirm the exact transition retained by publication, including
+                        // admissions during the post-commit deployment check.
+                        published.set(confirmationFor(row, remaining));
                     });
                 } catch (Exception failure) {
                     pending.computeIfPresent(key, (ignored, latest) ->
@@ -395,7 +395,14 @@ public final class PendingConnectorObservations {
                 } finally {
                     endWrite();
                 }
-                if (confirmation != null) {
+                if (committed) {
+                    WriteConfirmation confirmation = published.get();
+                    if (confirmation == null) {
+                        // Stop or an unavailable deployment can skip cache publication
+                        // and even retire the pending entry. Still confirm the committed
+                        // row using the latest same-deployment intent after that check.
+                        confirmation = confirmationFor(row, pending.get(key));
+                    }
                     confirmations.put(key, confirmation);
                     if (SentinelLeadership.isConnectorObservationGenerationCurrent(generation)) confirm(key, confirmation);
                 }
@@ -403,6 +410,13 @@ public final class PendingConnectorObservations {
         } finally {
             writer.unlock();
         }
+    }
+
+    private static WriteConfirmation confirmationFor(ConnectorStatusEvent row, PendingObservation latest) {
+        ConnectorStatusOnset replacement = latest != null && latest.row() != row
+                && row.getDeploymentTime().equals(latest.row().getDeploymentTime())
+                ? onset(latest.row()) : null;
+        return new WriteConfirmation(row, replacement);
     }
 
     private static void confirm(Identity key, WriteConfirmation confirmation) {
