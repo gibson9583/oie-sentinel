@@ -64,6 +64,7 @@ class ConnectorObservationDeploymentTest {
     void preservesEventOriginAndCurrentDeploymentInsteadOfRelabelingWithProcessingTime() {
         Instant occurred = now.minusSeconds(30);
         listener.processEvent(event(occurred));
+        PendingConnectorObservations.flush();
         assertEquals(1, recorded.size());
         assertEquals(occurred, recorded.get(0).getChangedTime());
         assertEquals(now.minusSeconds(60), recorded.get(0).getDeploymentTime());
@@ -73,6 +74,7 @@ class ConnectorObservationDeploymentTest {
     void queuedEventFromBeforeRedeployCannotBecomeAFreshObservation() {
         deployAt(now.minusSeconds(10));
         listener.processEvent(event(now.minusSeconds(30)));
+        PendingConnectorObservations.flush();
         assertTrue(recorded.isEmpty());
         assertNull(CollectorState.getInstance().getConnectorState(CHANNEL, 0));
     }
@@ -83,6 +85,7 @@ class ConnectorObservationDeploymentTest {
                 now.minusSeconds(30), now.minusSeconds(60));
         deployAt(now.minusSeconds(10));
         listener.processEvent(event(now.minusSeconds(5)));
+        PendingConnectorObservations.flush();
         assertEquals(1, recorded.size());
         assertEquals(now.minusSeconds(10), recorded.get(0).getDeploymentTime());
         assertNull(recorded.get(0).getPreviousState());
@@ -94,6 +97,7 @@ class ConnectorObservationDeploymentTest {
                 now.minusSeconds(10), now.minusSeconds(20));
         deployAt(now.minusSeconds(40));
         listener.processEvent(event(now.minusSeconds(30)));
+        PendingConnectorObservations.flush();
         assertEquals(1, recorded.size());
         assertEquals(now.minusSeconds(40), recorded.get(0).getDeploymentTime());
     }
@@ -101,6 +105,7 @@ class ConnectorObservationDeploymentTest {
     @Test
     void futureQueuedEventAfterClockRollbackIsNotPublishedAsCurrent() {
         listener.processEvent(event(now.plusSeconds(3600)));
+        PendingConnectorObservations.flush();
         assertTrue(recorded.isEmpty());
         assertNull(CollectorState.getInstance().getConnectorState(CHANNEL, 0));
     }
@@ -110,9 +115,11 @@ class ConnectorObservationDeploymentTest {
         ConnectionStatusEvent event = event(now.minusSeconds(5));
         failWrite = true;
         listener.processEvent(event);
+        PendingConnectorObservations.flush();
         assertNull(CollectorState.getInstance().getConnectorState(CHANNEL, 0));
         failWrite = false;
         listener.processEvent(event);
+        PendingConnectorObservations.flush();
         assertEquals(1, recorded.size());
         assertNotNull(CollectorState.getInstance().getConnectorState(CHANNEL, 0));
     }

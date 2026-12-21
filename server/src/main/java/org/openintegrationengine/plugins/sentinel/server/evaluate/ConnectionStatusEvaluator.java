@@ -5,8 +5,10 @@
  */
 package org.openintegrationengine.plugins.sentinel.server.evaluate;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -21,7 +23,10 @@ import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
@@ -29,6 +34,10 @@ import org.openintegrationengine.plugins.sentinel.server.db.ConnectorStatusRepos
 import org.openintegrationengine.plugins.sentinel.server.engine.PendingConnectorObservations;
 import org.openintegrationengine.plugins.sentinel.server.engine.SentinelLeadership;
 import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.ConnectorDeployment;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.ConnectorStatusOnset;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.PendingConnectorStatus;
+import org.openintegrationengine.plugins.sentinel.server.evaluate.EvaluationOutcome.Result;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
 import org.openintegrationengine.plugins.sentinel.shared.model.ConnectorStatusEvent;
 import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
@@ -55,8 +64,11 @@ import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
  * hide the failure. Rows written before node identities existed use the
  * reserved {@code legacy} identity. Rows without the current runtime
  * deployment marker remain unknown until a fresh state event arrives. A
- * separate observation-health lease must also be live: an uncommitted
- * transition invalidates telemetry without removing deployed identities.
+ * separate observation-health lease must also be live. A pending or selected
+ * write can preserve a durable OK verdict when neither state meets the breach
+ * criteria, or an immediate breach when all states breach and the minimum
+ * duration is zero. The evaluator sees its local writes directly and peer nodes'
+ * writes through their most recent presence snapshots.
  * Nodes running an older plugin without this lease remain unknown until
  * upgraded, rather than having their stale readings trusted.</p>
  *
@@ -116,6 +128,12 @@ import org.openintegrationengine.plugins.sentinel.shared.model.Monitor;
 public final class ConnectionStatusEvaluator {
 
     private static final Logger log = LoggerFactory.getLogger(ConnectionStatusEvaluator.class);
+    private static final ObjectReader pendingStatusReader = Json.mapper().readerFor(PendingConnectorStatus.class)
+            .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+    private static final ObjectReader writeConfirmationReader = Json.mapper().readerFor(ConnectorStatusOnset.class)
+            .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
 
     /**
      * {@code rollup} value (and the default): one trigger, one problem, and
@@ -207,35 +225,55 @@ public final class ConnectionStatusEvaluator {
 
     /** Evaluates one channel and preserves its action-time connector inventory for departure cleanup. */
     public static ChannelEvaluation evaluateChannel(Monitor monitor, String channelId, Instant now) {
-        Map<Integer, Map<String, Instant>> connectorNodes = NodeLeaseRepository.listActiveConnectorDeployments(channelId);
+        Map<Integer, Map<String, ConnectorDeployment>> connectorNodes = NodeLeaseRepository.listActiveConnectorDeployments(channelId);
         if (connectorNodes.isEmpty()) {
             return new ChannelEvaluation(evaluateStates(monitor, now, List.of()), connectorNodes.keySet());
         }
-        Set<String> healthyNodes = NodeLeaseRepository.listHealthyObservationNodeIds();
-        List<ConnectorStatusEvent> persisted =
-                ConnectorStatusRepository.listLatestConnectorStatusEvents(channelId);
+        JsonNode config = parseConfig(monitor.getConfigJson());
+        BreachCondition condition = breachCondition(config, now);
+        String localNodeId = SentinelLeadership.nodeId();
+        Map<Integer, Map<String, ConnectorDeployment>> peerRecheck = null;
         List<ConnectorStatusEvent> current = new ArrayList<>();
-        for (ConnectorStatusEvent event : persisted) {
-            if (event == null || !connectorNodes.containsKey(event.getMetadataId())) {
-                continue;
-            }
-            String nodeId = normalizedNodeId(event.getNodeId());
-            if (!healthyNodes.contains(nodeId)) {
-                continue; // retain its deployment below, but do not trust stale telemetry
-            }
-            if (nodeId.equals(SentinelLeadership.nodeId())
-                    && PendingConnectorObservations.isPending(channelId, event.getMetadataId())) {
-                continue; // persisted state is known to precede an uncommitted transition
-            }
-            Instant deployment = connectorNodes.get(event.getMetadataId()).get(nodeId);
-            Instant observedAt = event.getChangedTime();
-            // The listener checked the original event timestamp against the
-            // deployment before writing. Older changed_time columns lose
-            // sub-second precision on some vendors, so compare the precise
-            // deployment marker rather than repeating that lower time bound.
-            // Historical rows without a marker remain unknown after upgrade.
-            if (deployment != null && deployment.equals(event.getDeploymentTime())
-                    && observedAt != null && !observedAt.isAfter(now)) {
+        try (var statusRead = PendingConnectorObservations.beginStatusRead(channelId, condition::pendingResult)) {
+            List<ConnectorStatusEvent> persisted =
+                    ConnectorStatusRepository.listLatestConnectorStatusEvents(channelId);
+            for (ConnectorStatusEvent event : persisted) {
+                if (event == null || !connectorNodes.containsKey(event.getMetadataId())) {
+                    continue;
+                }
+                String nodeId = normalizedNodeId(event.getNodeId());
+                ConnectorDeployment deployment = connectorNodes.get(event.getMetadataId()).get(nodeId);
+                Instant observedAt = event.getChangedTime();
+                // Older changed_time columns lose sub-second precision. The precise
+                // deployment marker identifies the runtime that emitted the reading.
+                if (deployment == null || !deployment.observationHealthy()
+                        || !deployment.deployedTime().equals(event.getDeploymentTime())
+                        || observedAt == null || observedAt.isAfter(now)) {
+                    continue;
+                }
+                Result durable = condition.breaches(event.getNewState(), condition.durationSeconds(observedAt))
+                        ? Result.BREACH : Result.OK;
+                if (nodeId.equals(localNodeId)) {
+                    var pending = PendingConnectorObservations.pendingState(channelId, event.getMetadataId());
+                    if (!statusRead.canUse(event, durable) || (pending != null && (pending.unhealthy()
+                            || !pending.deploymentTime().equals(event.getDeploymentTime())
+                            || condition.pendingResult(pending.state(), pending.changedTime()) != durable))) {
+                        continue;
+                    }
+                } else {
+                    if (!canUseConfirmedWrite(event, durable, condition)) continue;
+                    if (!canUsePeerReading(deployment, event, durable, condition)) continue;
+                    // A heartbeat may have published different evidence while the
+                    // durable rows were read. Require both snapshots to agree with
+                    // the verdict, sharing one recheck across all peers and connectors.
+                    if (peerRecheck == null) peerRecheck = NodeLeaseRepository.listActiveConnectorDeployments(channelId);
+                    ConnectorDeployment rechecked = peerRecheck.getOrDefault(event.getMetadataId(), Map.of()).get(nodeId);
+                    if (!deployment.equals(rechecked) && (rechecked == null || !rechecked.observationHealthy()
+                            || !deployment.deployedTime().equals(rechecked.deployedTime())
+                            || !canUsePeerReading(rechecked, event, durable, condition))) {
+                        continue;
+                    }
+                }
                 current.add(event);
             }
         }
@@ -254,7 +292,7 @@ public final class ConnectionStatusEvaluator {
             observedNodes.computeIfAbsent(event.getMetadataId(), ignored -> new HashSet<>())
                     .add(normalizedNodeId(event.getNodeId()));
         }
-        for (Map.Entry<Integer, Map<String, Instant>> connector : connectorNodes.entrySet()) {
+        for (Map.Entry<Integer, Map<String, ConnectorDeployment>> connector : connectorNodes.entrySet()) {
             int metadataId = connector.getKey();
             for (String nodeId : connector.getValue().keySet()) {
                 if (!observedNodes.getOrDefault(metadataId, Set.of()).contains(nodeId)) {
@@ -265,15 +303,52 @@ public final class ConnectionStatusEvaluator {
                 }
             }
         }
-        return new ChannelEvaluation(evaluateStates(monitor, now, current), connectorNodes.keySet());
+        return new ChannelEvaluation(evaluateStates(config, condition, current), connectorNodes.keySet());
+    }
+
+    private static boolean canUseConfirmedWrite(ConnectorStatusEvent event, Result durable, BreachCondition condition) {
+        String confirmation = event.writeConfirmation();
+        if (confirmation == null) return true; // Rows written before transition confirmation.
+        if (ConnectorStatusRepository.isUnconfirmed(confirmation)) return false;
+        try {
+            ConnectorStatusOnset replacement = writeConfirmationReader.readValue(confirmation);
+            return replacement == null || (!replacement.changedTime().isBefore(event.getDeploymentTime())
+                    && condition.pendingResult(replacement.state(), replacement.changedTime()) == durable);
+        } catch (IOException invalidConfirmation) {
+            log.debug("Invalid connector write confirmation", invalidConfirmation);
+            return false;
+        }
+    }
+
+    private static boolean canUsePeerReading(ConnectorDeployment deployment, ConnectorStatusEvent event,
+            Result durable, BreachCondition condition) {
+        if (deployment.pendingStatus() == null) return true;
+        try {
+            PendingConnectorStatus summary = pendingStatusReader.readValue(deployment.pendingStatus());
+            if (summary == null) return false;
+            // Require strict ordering even when changed_time rounds up to whole seconds.
+            Instant earliestDurableOnset = event.getChangedTime().minusSeconds(1);
+            return summary.onsets().allMatch(observation -> {
+                if (observation.changedTime().isBefore(deployment.deployedTime())) return false;
+                Instant through = summary.overlapping() == null ? observation.changedTime() : summary.through();
+                return (through != null && earliestDurableOnset.isAfter(through))
+                        || condition.pendingResult(observation.state(), observation.changedTime()) == durable;
+            });
+        } catch (IOException invalidSummary) {
+            log.debug("Invalid pending connector status in cluster presence", invalidSummary);
+            return false;
+        }
     }
 
     /** Package-visible seam for deterministic union tests; production reads through the repository. */
     static List<ConnectorEvaluation> evaluateStates(
             Monitor monitor, Instant now, List<ConnectorStatusEvent> latestEvents) {
         JsonNode config = parseConfig(monitor.getConfigJson());
-        Set<String> alertOnStates = parseAlertOnStates(config);
-        long minDurationSeconds = Math.max(0L, config.path("minDurationSeconds").asLong(0L));
+        return evaluateStates(config, breachCondition(config, now), latestEvents);
+    }
+
+    private static List<ConnectorEvaluation> evaluateStates(
+            JsonNode config, BreachCondition condition, List<ConnectorStatusEvent> latestEvents) {
         // Trimmed and case-insensitive, matching exactly what
         // MonitorService.validateRollup accepts — if this read were stricter
         // than the validator, a saved-and-accepted CHANNEL monitor would
@@ -316,11 +391,8 @@ public final class ConnectionStatusEvaluator {
 
             for (ConnectorStatusEvent event : active) {
                 String stateName = event.getNewState() != null ? event.getNewState() : "UNKNOWN";
-                long durationSeconds = event.getChangedTime() != null
-                        ? Math.max(0L, Duration.between(event.getChangedTime(), now).getSeconds())
-                        : 0L;
-                boolean breaching = alertOnStates.contains(stateName)
-                        && durationSeconds >= minDurationSeconds;
+                long durationSeconds = condition.durationSeconds(event.getChangedTime());
+                boolean breaching = condition.breaches(stateName, durationSeconds);
                 NodeReading reading = new NodeReading(
                         normalizedNodeId(event.getNodeId()), stateName, event.getChangedTime(),
                         durationSeconds, breaching, event.getNewState() != null);
@@ -375,6 +447,31 @@ public final class ConnectionStatusEvaluator {
             return evaluations;
         }
         return List.of(rollUp(evaluations, connectors));
+    }
+
+    private static BreachCondition breachCondition(JsonNode config, Instant now) {
+        long minDurationSeconds = Math.max(0L, config.path("minDurationSeconds").asLong(0L));
+        return new BreachCondition(parseAlertOnStates(config), minDurationSeconds, now);
+    }
+
+    private record BreachCondition(Set<String> alertOnStates, long minDurationSeconds, Instant now) {
+        private long durationSeconds(Instant since) {
+            return since == null ? 0L : Math.max(0L, Duration.between(since, now).getSeconds());
+        }
+
+        private boolean breaches(String state, long durationSeconds) {
+            return alertOnStates.contains(state) && durationSeconds >= minDurationSeconds;
+        }
+
+        /** The durable verdict this observation can preserve, never a substitute for a durable row. */
+        private Result pendingResult(String state, Instant since) {
+            if (since == null) return Result.INSUFFICIENT_DATA;
+            // Some schemas can round changed_time down to seconds. Allow a durable OK
+            // only if the write also falls below the threshold at that earliest onset.
+            if (!breaches(state, durationSeconds(since.truncatedTo(ChronoUnit.SECONDS)))) return Result.OK;
+            // A replacement can restart the duration, but cannot change an immediate breach.
+            return minDurationSeconds == 0 ? Result.BREACH : Result.INSUFFICIENT_DATA;
+        }
     }
 
     /** One node's current reading, normalized for deterministic aggregation. */

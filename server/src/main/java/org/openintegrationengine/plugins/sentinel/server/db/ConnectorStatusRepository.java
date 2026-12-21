@@ -11,12 +11,15 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.mirth.connect.server.util.SqlConfig;
 
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.ConnectorStatusOnset;
+import org.openintegrationengine.plugins.sentinel.server.util.Json;
 import org.openintegrationengine.plugins.sentinel.shared.model.ConnectorStatusEvent;
 
 /**
@@ -29,14 +32,12 @@ import org.openintegrationengine.plugins.sentinel.shared.model.ConnectorStatusEv
  * opening a manual-commit session. This class holds no state of its own, so
  * like {@code MonitorRepository} and {@code TriggerStateRepository} it is a
  * plain collection of static methods rather than an
- * init()/getInstance()/close() singleton. The insert statement is a plain
- * insert with no generated-key retrieval — nothing here ever needs the id of
- * a freshly-written row back — so this repository has no use for the
- * toInteger/toBoolean coercion helpers found in the other repositories.</p>
+ * init()/getInstance()/close() singleton.</p>
  */
 public final class ConnectorStatusRepository {
 
     private static final String NAMESPACE = "Sentinel";
+    private static final String UNCONFIRMED_PREFIX = "pending:";
     private static final Logger log = LoggerFactory.getLogger(ConnectorStatusRepository.class);
 
     private ConnectorStatusRepository() {
@@ -50,9 +51,7 @@ public final class ConnectorStatusRepository {
     /**
      * Records a connector connection-state transition.
      *
-     * @param event the event to persist; its {@code id} field is ignored (the
-     *              database assigns it, but this statement never retrieves
-     *              the generated key back)
+     * @param event the event to persist, populated with its new database ID
      * @throws RepositoryException on persistence failure
      */
     public static void insertConnectorStatusEvent(ConnectorStatusEvent event) {
@@ -65,13 +64,39 @@ public final class ConnectorStatusRepository {
             params.put("new_state", event.getNewState());
             params.put("changed_time", toTimestamp(event.getChangedTime()));
             params.put("deployment_time", toTimestamp(event.getDeploymentTime()));
+            params.put("writeConfirmation", event.writeConfirmation());
 
             SqlConfig.getInstance().getSqlSessionManager().insert(stmt("insertConnectorStatusEvent"), params);
+            if (params.get("id") instanceof Number id) event.setId(id.longValue());
         } catch (Exception e) {
             log.error("Failed to insert connector status event for channel {}, metadata {}",
                     event.getChannelId(), event.getMetadataId(), e);
             throw new RepositoryException(e);
         }
+    }
+
+    public static void markUnconfirmed(ConnectorStatusEvent event) {
+        if (event.writeConfirmation() == null) event.writeConfirmation(UNCONFIRMED_PREFIX + UUID.randomUUID());
+    }
+
+    public static boolean isUnconfirmed(String confirmation) {
+        return confirmation != null && confirmation.startsWith(UNCONFIRMED_PREFIX);
+    }
+
+    /**
+     * Attests what was pending after this row committed. The insert's token
+     * makes confirmation idempotent, including when a retry follows a lost reply.
+     * If a driver omitted the ID, the indexed connector identity scopes the lookup.
+     */
+    public static void confirmConnectorStatusEvent(ConnectorStatusEvent event, ConnectorStatusOnset replacement) {
+        Map<String, Object> params = new HashMap<>();
+        params.put("id", event.getId());
+        params.put("channelId", event.getChannelId());
+        params.put("metadataId", event.getMetadataId());
+        params.put("nodeId", event.getNodeId());
+        params.put("token", event.writeConfirmation());
+        params.put("confirmation", replacement == null ? "null" : Json.write(replacement));
+        SqlConfig.getInstance().getSqlSessionManager().update(stmt("confirmConnectorStatusEvent"), params);
     }
 
     /**
@@ -199,6 +224,7 @@ public final class ConnectorStatusRepository {
         event.setNewState((String) row.get("new_state"));
         event.setChangedTime(toInstant(row.get("changed_time")));
         event.setDeploymentTime(toInstant(row.get("deployment_time")));
+        event.writeConfirmation((String) row.get("write_confirmation"));
         return event;
     }
 

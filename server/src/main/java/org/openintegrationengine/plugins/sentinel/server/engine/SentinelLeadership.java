@@ -16,6 +16,7 @@ import java.util.HashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -264,10 +265,9 @@ public final class SentinelLeadership {
      * leadership answer to consult rather than racing the first renewal.
      *
      * <p>The first acquire-or-renew pass runs synchronously on the caller's
-     * thread for exactly that reason; the periodic passes then follow on a
-     * single named daemon thread. Named so a thread dump during an HA incident
-     * shows immediately whether the heartbeat is stuck, daemon so a heartbeat
-     * blocked in a database call can never hold the JVM open.</p>
+     * thread for exactly that reason. Subsequent passes run serially on a
+     * two-thread daemon scheduler so the connector timer can still signal
+     * the writer during a blocked heartbeat.</p>
      *
      * <p>Idempotence guard mirrors {@code SentinelScheduler.start} and
      * {@code ActionDispatcher.startDispatchExecutor}: a second call logs and
@@ -296,8 +296,9 @@ public final class SentinelLeadership {
         standingDown = false;
         long generation = ++lifecycleGeneration;
 
-        ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(runnable -> {
-            Thread thread = new Thread(runnable, "sentinel-leadership");
+        AtomicInteger threadNumber = new AtomicInteger();
+        ScheduledExecutorService executor = Executors.newScheduledThreadPool(2, runnable -> {
+            Thread thread = new Thread(runnable, "sentinel-leadership-" + threadNumber.incrementAndGet());
             thread.setDaemon(true);
             return thread;
         });
@@ -305,6 +306,10 @@ public final class SentinelLeadership {
 
         heartbeat(generation);
 
+        // A heartbeat can block on a lease write. Keep a second scheduler
+        // thread available to signal the single connector observation writer.
+        executor.scheduleWithFixedDelay(() -> PendingConnectorObservations.requestFlush(generation, false),
+                250, 250, TimeUnit.MILLISECONDS);
         executor.scheduleAtFixedRate(() -> heartbeat(generation),
                 HEARTBEAT_SECONDS, HEARTBEAT_SECONDS, TimeUnit.SECONDS);
     }
@@ -445,10 +450,11 @@ public final class SentinelLeadership {
             // Runtime membership is independent of telemetry confidence. A
             // missing observation must never look like an undeployed channel
             // and auto-resolve its incident after a presence lease expires.
-            heartbeatNodePresence(databaseNow, generation);
+            var observations = heartbeatNodePresence(generation);
             if (!isCurrentGeneration(generation)) return;
-            heartbeatObservationHealth(generation);
-            PendingConnectorObservations.requestFlush(generation);
+            PendingConnectorObservations.pruneObsolete(generation);
+            heartbeatObservationHealth(generation, observations);
+            PendingConnectorObservations.requestFlush(generation, true);
             if (!isCurrentGeneration(generation)) {
                 return;
             }
@@ -497,7 +503,7 @@ public final class SentinelLeadership {
      * owns one presence row. A clean stop expires it immediately; a crash
      * removes the node from evaluation when the ordinary lease duration lapses.
      */
-    private static void heartbeatNodePresence(Instant databaseNow, long generation) {
+    private static NodeLeaseRepository.PendingPublication heartbeatNodePresence(long generation) {
         EngineController engine = ControllerFactory.getFactory().createEngineController();
         Set<String> deployed = engine.getDeployedIds();
         if (deployed == null) {
@@ -519,19 +525,22 @@ public final class SentinelLeadership {
         if (!deployed.equals(engine.getDeployedIds())) {
             throw new IllegalStateException("Deployment inventory changed while reading connector identities");
         }
-        if (!isCurrentGeneration(generation)) {
-            return;
-        }
-        if (NodeLeaseRepository.refreshNodePresence(PRESENCE_LEASE_NAME, NODE_ID, LEASE_SECONDS,
-                inventory, () -> isCurrentGeneration(generation))) {
+        var observations = new NodeLeaseRepository.PendingPublication(
+                () -> PendingConnectorObservations.snapshotForPresence(inventory),
+                () -> isCurrentGeneration(generation));
+        if (isCurrentGeneration(generation) && NodeLeaseRepository.refreshNodePresence(
+                PRESENCE_LEASE_NAME, NODE_ID, LEASE_SECONDS, inventory, observations,
+                () -> isCurrentGeneration(generation))) {
             releasePresenceWrittenByStalePass(generation);
         }
+        return observations;
     }
 
-    /** Publish health only after retry completion, without removing deployment presence. */
-    private static void heartbeatObservationHealth(long generation) {
+    /** Withdraw health on failed or stalled writes without removing deployment presence. */
+    private static void heartbeatObservationHealth(long generation,
+            NodeLeaseRepository.PendingPublication observations) {
         if (!isCurrentGeneration(generation)) return;
-        if (PendingConnectorObservations.hasPending()) {
+        if (PendingConnectorObservations.hasUnhealthyObservations()) {
             NodeLease health = NodeLeaseRepository.getNodeLease(OBSERVATION_LEASE_NAME);
             if (!isCurrentGeneration(generation)) return;
             if (health != null && NODE_ID.equals(health.getNodeId()) && health.getLeaseEpoch() != null) {
@@ -540,7 +549,7 @@ public final class SentinelLeadership {
             return;
         }
         if (NodeLeaseRepository.refreshObservationHealth(OBSERVATION_LEASE_NAME, NODE_ID, LEASE_SECONDS,
-                () -> isCurrentGeneration(generation) && !PendingConnectorObservations.hasPending())) {
+                () -> isCurrentGeneration(generation) && !PendingConnectorObservations.hasUnhealthyObservations(), observations)) {
             releasePresenceWrittenByStalePass(generation);
         }
     }

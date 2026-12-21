@@ -124,6 +124,7 @@
         <result property="changed_time" column="changed_time" />
         <result property="node_id" column="node_id" />
         <result property="deployment_time" column="deployment_time" javaType="java.sql.Timestamp" />
+        <result property="write_confirmation" column="write_confirmation" javaType="java.lang.String" />
     </resultMap>
 
     <resultMap id="actionResult" type="map">
@@ -708,15 +709,28 @@
 
     <!-- ========== CONNECTOR_STATUS_EVENT (sentinel_connector_status_event) ========== -->
 
-    <insert id="insertConnectorStatusEvent" parameterType="map">
+    <insert id="insertConnectorStatusEvent" parameterType="map" useGeneratedKeys="true" keyProperty="id">
         INSERT INTO sentinel_connector_status_event (channel_id, metadata_id, node_id, previous_state,
-            new_state, changed_time, deployment_time)
+            new_state, changed_time, deployment_time, write_confirmation)
         VALUES (#{channel_id}, #{metadata_id,jdbcType=INTEGER}, #{node_id}, #{previous_state},
-            #{new_state}, #{changed_time}, #{deployment_time,jdbcType=TIMESTAMP})
+            #{new_state}, #{changed_time}, #{deployment_time,jdbcType=TIMESTAMP}, #{writeConfirmation,jdbcType=VARCHAR})
     </insert>
 
+    <update id="confirmConnectorStatusEvent" parameterType="map">
+        UPDATE sentinel_connector_status_event
+        SET write_confirmation = #{confirmation,jdbcType=VARCHAR}
+        WHERE write_confirmation = #{token,jdbcType=VARCHAR}
+        <choose>
+            <when test="id != null">AND id = #{id}</when>
+            <otherwise>
+                AND channel_id = #{channelId} AND node_id = #{nodeId}
+                AND metadata_id = #{metadataId,jdbcType=INTEGER}
+            </otherwise>
+        </choose>
+    </update>
+
     <select id="listLatestConnectorStatusEvents" parameterType="map" resultMap="connectorStatusEventResult">
-        SELECT e.id, e.channel_id, e.metadata_id, e.node_id, e.previous_state, e.new_state, e.changed_time, e.deployment_time
+        SELECT e.id, e.channel_id, e.metadata_id, e.node_id, e.previous_state, e.new_state, e.changed_time, e.deployment_time, e.write_confirmation
         FROM sentinel_connector_status_event e
         WHERE e.channel_id = #{channelId}
           AND NOT EXISTS (
@@ -998,9 +1012,15 @@
     </delete>
 
     <insert id="insertChannelPresence" parameterType="map">
-        INSERT INTO sentinel_channel_presence (channel_id, node_id, metadata_id, deployed_time)
-        VALUES (#{channelId}, #{nodeId}, #{metadataId,jdbcType=INTEGER}, #{deployedTime,jdbcType=TIMESTAMP})
+        INSERT INTO sentinel_channel_presence (channel_id, node_id, metadata_id, deployed_time, pending_status)
+        VALUES (#{channelId}, #{nodeId}, #{metadataId,jdbcType=INTEGER}, #{deployedTime,jdbcType=TIMESTAMP},
+                #{pendingStatus,jdbcType=VARCHAR})
     </insert>
+
+    <update id="updatePendingStatus" parameterType="map">
+        UPDATE sentinel_channel_presence SET pending_status = #{pendingStatus,jdbcType=VARCHAR}
+        WHERE node_id = #{nodeId} AND channel_id = #{channelId} AND metadata_id = #{metadataId,jdbcType=INTEGER}
+    </update>
 
     <select id="listActiveDeployedChannelIds" resultType="string">
         SELECT DISTINCT presence.channel_id FROM sentinel_channel_presence presence
@@ -1019,13 +1039,25 @@
         <result property="metadata_id" column="metadata_id" />
         <result property="node_id" column="node_id" />
         <result property="deployed_time" column="deployed_time" javaType="java.sql.Timestamp" />
+        <result property="pending_status" column="pending_status" javaType="java.lang.String" />
+        <result property="lease_name" column="lease_name" javaType="java.lang.String" />
     </resultMap>
 
+    <!-- Both heartbeat transactions lock their lease before updating connector rows.
+         Match that order under RS. A hash join could build its table from presence
+         first even with fixed join order, so probe presence by (node_id, channel_id)
+         with a nested loop after reading both leases. -->
     <select id="listActiveConnectorNodes" parameterType="map" resultMap="connectorPresenceResult">
-        SELECT presence.metadata_id, presence.node_id, presence.deployed_time FROM sentinel_channel_presence presence
-        INNER JOIN sentinel_node_lease lease ON lease.node_id = presence.node_id
+        SELECT presence.metadata_id, presence.node_id, presence.deployed_time, presence.pending_status, observation.lease_name
+        FROM --DERBY-PROPERTIES joinOrder=FIXED
+            sentinel_node_lease lease
+            LEFT JOIN sentinel_node_lease observation ON observation.node_id = lease.node_id
+              AND observation.lease_name LIKE 'sentinel-observation-%' AND observation.expires_time &gt; CURRENT_TIMESTAMP
+            INNER JOIN sentinel_channel_presence presence --DERBY-PROPERTIES joinStrategy=NESTEDLOOP
+              ON presence.node_id = lease.node_id
         WHERE presence.channel_id = #{channelId}
           AND lease.lease_name LIKE 'sentinel-presence-%' AND lease.expires_time &gt; CURRENT_TIMESTAMP
+        WITH RS
     </select>
 
     <!-- ========== MATCH_SAMPLE (sentinel_match_sample) ========== -->

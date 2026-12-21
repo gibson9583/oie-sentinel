@@ -66,7 +66,7 @@ class SentinelLeadershipLifecycleTest {
         controllers = Mockito.mockStatic(ControllerFactory.class);
         controllers.when(ControllerFactory::getFactory).thenReturn(factory);
         leases.when(() -> NodeLeaseRepository.refreshNodePresence(anyString(), anyString(), eq(90),
-                any(), any(BooleanSupplier.class))).thenReturn(true);
+                any(), any(), any(BooleanSupplier.class))).thenReturn(true);
 
         NodeLease presence = new NodeLease();
         presence.setNodeId(SentinelLeadership.nodeId());
@@ -164,7 +164,7 @@ class SentinelLeadershipLifecycleTest {
 
         leases.verify(() -> NodeLeaseRepository.refreshNodePresence(
                 argThat(name -> name != null && name.startsWith("sentinel-presence-")),
-                eq(SentinelLeadership.nodeId()), eq(90), eq(Map.of("deployed-channel", new NodeLeaseRepository.ChannelDeployment(Set.of(0, 1), Instant.EPOCH))), any(BooleanSupplier.class)));
+                eq(SentinelLeadership.nodeId()), eq(90), eq(Map.of("deployed-channel", new NodeLeaseRepository.ChannelDeployment(Set.of(0, 1), Instant.EPOCH))), any(), any(BooleanSupplier.class)));
         assertNull(field("leadershipEpoch").get(null));
     }
 
@@ -177,7 +177,7 @@ class SentinelLeadershipLifecycleTest {
         SentinelLeadership.heartbeat(275L);
 
         leases.verify(() -> NodeLeaseRepository.refreshNodePresence(anyString(), anyString(), eq(90),
-                any(), any(BooleanSupplier.class)), Mockito.never());
+                any(), any(), any(BooleanSupplier.class)), Mockito.never());
     }
 
     @Test
@@ -185,7 +185,7 @@ class SentinelLeadershipLifecycleTest {
         setClaim(300L, null, 0L);
         leases.when(NodeLeaseRepository::getDatabaseTime).thenReturn(Instant.EPOCH);
         leases.when(() -> NodeLeaseRepository.refreshNodePresence(anyString(), anyString(), eq(90),
-                any(), any(BooleanSupplier.class)))
+                any(), any(), any(BooleanSupplier.class)))
                 .thenAnswer(invocation -> {
                     set("lifecycleGeneration", 301L);
                     return false;
@@ -209,7 +209,7 @@ class SentinelLeadershipLifecycleTest {
                 name -> name != null && name.startsWith("sentinel-presence-"))))
                 .thenReturn(inserted);
         leases.when(() -> NodeLeaseRepository.refreshNodePresence(anyString(), anyString(), eq(90),
-                any(), any(BooleanSupplier.class)))
+                any(), any(), any(BooleanSupplier.class)))
                 .thenAnswer(invocation -> {
                     set("lifecycleGeneration", 401L);
                     set("standingDown", true);
@@ -231,7 +231,7 @@ class SentinelLeadershipLifecycleTest {
         setClaim(450L, null, 0L);
         leases.when(NodeLeaseRepository::getDatabaseTime).thenReturn(Instant.EPOCH);
         leases.when(() -> NodeLeaseRepository.refreshObservationHealth(anyString(), anyString(), eq(90),
-                any(BooleanSupplier.class))).thenAnswer(call -> {
+                any(BooleanSupplier.class), any())).thenAnswer(call -> {
                     BooleanSupplier current = call.getArgument(3);
                     assertTrue(current.getAsBoolean());
                     set("lifecycleGeneration", 451L);
@@ -250,7 +250,7 @@ class SentinelLeadershipLifecycleTest {
         leases.when(() -> NodeLeaseRepository.getNodeLease(argThat(
                 name -> name != null && name.startsWith("sentinel-observation-")))).thenReturn(health);
         leases.when(() -> NodeLeaseRepository.refreshObservationHealth(anyString(), anyString(), eq(90),
-                any(BooleanSupplier.class))).thenAnswer(call -> {
+                any(BooleanSupplier.class), any())).thenAnswer(call -> {
                     set("lifecycleGeneration", 461L); set("standingDown", true); return true;
                 });
         SentinelLeadership.heartbeat(460L);
@@ -265,12 +265,12 @@ class SentinelLeadershipLifecycleTest {
         leases.when(NodeLeaseRepository::getDatabaseTime).thenReturn(Instant.EPOCH);
         try (MockedStatic<PendingConnectorObservations> pending = Mockito.mockStatic(PendingConnectorObservations.class)) {
             java.util.concurrent.atomic.AtomicBoolean dirty = new java.util.concurrent.atomic.AtomicBoolean();
-            pending.when(PendingConnectorObservations::hasPending).thenAnswer(call -> dirty.get());
+            pending.when(PendingConnectorObservations::hasUnhealthyObservations).thenAnswer(call -> dirty.get());
             leases.when(() -> NodeLeaseRepository.refreshObservationHealth(anyString(), anyString(), eq(90),
-                    any(BooleanSupplier.class))).thenAnswer(call -> {
+                    any(BooleanSupplier.class), any())).thenAnswer(call -> {
                         BooleanSupplier current = call.getArgument(3);
                         assertTrue(current.getAsBoolean()); dirty.set(true);
-                        assertFalse(current.getAsBoolean(), "new pending event must roll back health publication");
+                        assertFalse(current.getAsBoolean(), "newly unhealthy observations must roll back health publication");
                         return false;
                     });
             SentinelLeadership.heartbeat(470L);

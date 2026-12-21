@@ -686,12 +686,40 @@ final class MapperStatementMatrix {
                     session.insert("Sentinel.insertChannelPresence", Map.of("channelId", channelA, "nodeId", node, "metadataId", 0, "deployedTime", deployed));
                 }
                 session.insert("Sentinel.insertChannelPresence", Map.of("channelId", channelB, "nodeId", "inventory-b", "metadataId", 0, "deployedTime", deployed));
-                session.insert("Sentinel.insertChannelPresence", Map.of("channelId", channelA, "nodeId", "inventory-a", "metadataId", 1, "deployedTime", deployed));
+                String pendingStatus = "{\"state\":\"DISCONNECTED\"}";
+                session.insert("Sentinel.insertChannelPresence", Map.of("channelId", channelA,
+                        "nodeId", "inventory-a", "metadataId", 1, "deployedTime", deployed,
+                        "pendingStatus", "{}"));
+                assertEquals(1, session.update("Sentinel.updatePendingStatus", Map.of("channelId", channelA,
+                        "nodeId", "inventory-a", "metadataId", 1, "pendingStatus", pendingStatus)));
                 session.insert("Sentinel.insertChannelPresence", Map.of("channelId", channelA, "nodeId", "inventory-b", "metadataId", 2, "deployedTime", deployed));
                 assertEquals(java.util.Set.of("0/inventory-a", "1/inventory-a", "0/inventory-b", "2/inventory-b"),
                         connectorNodes(session, channelA), database.vendor() + " connector inventory lost runtime identities");
-                MatrixEvidenceSupport.observation(database.vendor(), "active-connector-inventory",
-                        session.selectList("Sentinel.listActiveConnectorNodes", Map.of("channelId", channelA)));
+                Map<String, Object> health = parameters(seed);
+                health.put("lease_name", "sentinel-observation-inventory-a");
+                health.put("node_id", "inventory-a");
+                session.insert("Sentinel.insertNodeLease", health);
+                List<Map<String, Object>> inventory = session.selectList("Sentinel.listActiveConnectorNodes",
+                        Map.of("channelId", channelA));
+                for (Map<String, Object> connector : inventory) {
+                    if ("inventory-a".equals(connector.get("node_id"))) {
+                        assertEquals("sentinel-observation-inventory-a", connector.get("lease_name"), database.vendor());
+                    } else {
+                        assertNull(connector.get("lease_name"), database.vendor());
+                    }
+                    if (((Number) connector.get("metadata_id")).intValue() == 1) {
+                        assertEquals(pendingStatus, connector.get("pending_status"), database.vendor());
+                    } else {
+                        assertNull(connector.get("pending_status"), database.vendor());
+                    }
+                }
+                MatrixEvidenceSupport.observation(database.vendor(), "active-connector-inventory", inventory);
+                session.update("Sentinel.releaseNodeLease", Map.of("leaseName", "sentinel-observation-inventory-a",
+                        "nodeId", "inventory-a", "leaseEpoch", 1L));
+                List<Map<String, Object>> withoutHealth = session.selectList("Sentinel.listActiveConnectorNodes",
+                        Map.of("channelId", channelA));
+                assertEquals(inventory.size(), withoutHealth.size(), database.vendor());
+                assertTrue(withoutHealth.stream().allMatch(connector -> connector.get("lease_name") == null), database.vendor());
                 assertEquals(java.util.Set.of(channelA, channelB), new java.util.HashSet<>(
                         session.<String>selectList("Sentinel.listActiveDeployedChannelIds")), database.vendor());
                 assertEquals(java.util.Set.of("inventory-a", "inventory-b"), new java.util.HashSet<>(
@@ -702,11 +730,21 @@ final class MapperStatementMatrix {
                 observation.put("channel_id", channelA);
                 observation.put("node_id", "inventory-a");
                 observation.put("metadata_id", 0);
+                observation.put("writeConfirmation", "pending:matrix");
                 session.insert("Sentinel.insertConnectorStatusEvent", observation);
                 List<Map<String, Object>> events = session.selectList("Sentinel.listLatestConnectorStatusEvents",
                         Map.of("channelId", channelA));
                 assertEquals(1, events.size());
                 assertEquals(deployed, events.get(0).get("deployment_time"), database.vendor() + " lost observation deployment identity");
+                assertEquals("pending:matrix", events.get(0).get("write_confirmation"), database.vendor());
+                assertEquals(((Number) events.get(0).get("id")).longValue(),
+                        ((Number) observation.get("id")).longValue(), database.vendor());
+                Map<String, Object> confirmation = Map.of("id", observation.get("id"), "token", "pending:matrix",
+                        "confirmation", "null");
+                assertEquals(1, session.update("Sentinel.confirmConnectorStatusEvent", confirmation), database.vendor());
+                assertEquals(0, session.update("Sentinel.confirmConnectorStatusEvent", confirmation), database.vendor());
+                events = session.selectList("Sentinel.listLatestConnectorStatusEvents", Map.of("channelId", channelA));
+                assertEquals("null", events.get(0).get("write_confirmation"), database.vendor());
                 MatrixEvidenceSupport.observation(database.vendor(), "deployed-connector-observation", events);
 
                 session.update("Sentinel.releaseNodeLease", Map.of("leaseName", "sentinel-presence-inventory-b",

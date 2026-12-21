@@ -22,9 +22,8 @@ import com.mirth.connect.donkey.server.channel.Channel;
 
 
 /**
- * Sentinel's own {@code CONNECTION_STATUS} event listener — the source of
- * truth for live connector connection states and the writer of
- * {@code sentinel_connector_status_event} transition rows.
+ * Sentinel's {@code CONNECTION_STATUS} listener feeds the asynchronous
+ * writer for {@code sentinel_connector_status_event}.
  *
  * <p>Why a listener instead of reading the engine's dashboardstatus plugin:
  * {@code ConnectionStatusLogController.getConnectionStatesForServer()} throws
@@ -40,7 +39,7 @@ import com.mirth.connect.donkey.server.channel.Channel;
  * <p>The {@link EventListener} base class starts its consumer thread in its
  * constructor and delivers events on that thread, so this class must only be
  * instantiated when the plugin actually starts, and everything it touches
- * ({@link CollectorState}, the repository) is thread-safe. It is registered
+ * ({@link CollectorState}, the pending map) is thread-safe. It is registered
  * in {@code SentinelServicePlugin.start()} via
  * {@code EventController.addListener} and torn down by
  * {@code removeListener}, which also invokes {@code shutdown()} on the
@@ -52,12 +51,12 @@ public class SentinelConnectorStatusListener extends EventListener {
 
     /** Shutdown interrupts the consumer without waiting for its in-flight callback. */
     private volatile boolean retired;
+    private long lastLagWarningMillis;
 
     /**
      * Subscribes to connection-status events only — the event controller
      * routes each listener exclusively to the queues for the types it
-     * declares, so declaring the minimal set keeps message-volume events off
-     * this thread entirely.
+     * declares, including per-message TCP status changes.
      */
     @Override
     public Set<EventType> getEventTypes() {
@@ -76,8 +75,7 @@ public class SentinelConnectorStatusListener extends EventListener {
 
     /**
      * Handles one connection-status event: ignores transient non-state
-     * notifications, and on a genuine state transition writes a history row
-     * and updates the live in-memory state.
+     * notifications and admits the latest state for asynchronous persistence.
      *
      * <p>The whole body is wrapped in try/catch because this runs on the
      * listener's single consumer thread — an uncaught exception would not
@@ -89,11 +87,18 @@ public class SentinelConnectorStatusListener extends EventListener {
     protected void processEvent(Event event) {
         try {
             if (retired) return;
-            long generation = SentinelLeadership.connectorObservationGeneration();
             if (!(event instanceof ConnectionStatusEvent)) {
                 return;
             }
             ConnectionStatusEvent statusEvent = (ConnectionStatusEvent) event;
+
+            long nowMillis = System.currentTimeMillis();
+            long eventMillis = statusEvent.getDateTime();
+            long lagMillis = nowMillis - eventMillis;
+            if (lagMillis >= 10_000 && nowMillis - lastLagWarningMillis >= 60_000) {
+                lastLagWarningMillis = nowMillis;
+                log.warn("Connector status consumer is {} ms behind", lagMillis);
+            }
 
             ConnectionStatusEventType state = statusEvent.getState();
             // INFO/FAILURE are transient one-off messages, not connection
@@ -120,8 +125,8 @@ public class SentinelConnectorStatusListener extends EventListener {
 
             // Retain the origin timestamp. Relabeling a queued event with its
             // processing time could make a previous deployment look current.
-            Instant occurred = Instant.ofEpochMilli(statusEvent.getDateTime());
-            Instant now = Instant.now();
+            Instant occurred = Instant.ofEpochMilli(eventMillis);
+            Instant now = Instant.ofEpochMilli(nowMillis);
             Channel deployed = ControllerFactory.getFactory().createEngineController().getDeployedChannel(channelId);
             if (deployed == null || deployed.getDeployDate() == null
                     || (deployed.getMetaDataIds() != null && !deployed.getMetaDataIds().contains(metadataId))) {
@@ -143,7 +148,7 @@ public class SentinelConnectorStatusListener extends EventListener {
             row.setNewState(state.name());
             row.setChangedTime(occurred);
             row.setDeploymentTime(deployedAt);
-            PendingConnectorObservations.observe(row, generation, () -> !retired);
+            PendingConnectorObservations.observe(row, () -> !retired);
         } catch (Throwable t) {
             // Never propagate: this thread services every connector's status
             // events; one bad event (or a transient DB outage) must not stop

@@ -24,6 +24,7 @@ import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
 import org.apache.ibatis.type.JdbcType;
 import org.junit.jupiter.api.*;
 import org.mockito.MockedStatic;
+import org.openintegrationengine.plugins.sentinel.server.util.Json;
 import org.openintegrationengine.plugins.sentinel.shared.model.ConnectorStatusEvent;
 import org.openintegrationengine.plugins.sentinel.shared.model.NodeLease;
 
@@ -65,6 +66,9 @@ class LeaseFencePersistenceTest {
                     }
                 }
             }
+            // This minimal fixture loads individual DDL scripts. The v16 and v17 migrations are Java-based.
+            sql.execute("ALTER TABLE sentinel_channel_presence ADD COLUMN pending_status VARCHAR(1024)");
+            sql.execute("ALTER TABLE sentinel_connector_status_event ADD COLUMN write_confirmation VARCHAR(256)");
         }
         Configuration cfg = new Configuration(new Environment("fencing", new JdbcTransactionFactory(),
                 new UnpooledDataSource(driver, url, null, null)));
@@ -243,6 +247,81 @@ class LeaseFencePersistenceTest {
                 "sentinel-presence-b", "node-b", 90, Map.of(rejected, new NodeLeaseRepository.ChannelDeployment(Set.of(0), Instant.EPOCH)), () -> true));
         assertNull(NodeLeaseRepository.getNodeLease("sentinel-presence-b"),
                 "Failed startup must not expose an active node without a complete inventory");
+    }
+
+    @Test
+    void derbyInventoryWaitsForHealthRenewalBeforeReadingThePendingSummary() throws Exception {
+        Assumptions.assumeTrue(schema == null, "Uses Derby lock diagnostics");
+        assertTrue(NodeLeaseRepository.refreshNodePresence("sentinel-presence-a", "node-a", 90,
+                Map.of(CHANNEL, new NodeLeaseRepository.ChannelDeployment(Set.of(0), Instant.EPOCH)), () -> true));
+        String health = "sentinel-observation-a";
+        assertTrue(NodeLeaseRepository.refreshObservationHealth(health, "node-a", 90, () -> true));
+        var disconnect = new NodeLeaseRepository.PendingConnectorStatus(
+                new NodeLeaseRepository.ConnectorStatusOnset("DISCONNECTED", Instant.EPOCH), null);
+        var leaseLocked = new CountDownLatch(1);
+        ExecutorService reader = Executors.newSingleThreadExecutor();
+        try {
+            Future<Map<String, Object>> inventory = reader.submit(() -> {
+                assertTrue(leaseLocked.await(5, TimeUnit.SECONDS));
+                return sessions.selectOne("Sentinel.listActiveConnectorNodes", Map.of("channelId", CHANNEL));
+            });
+            var observations = new NodeLeaseRepository.PendingPublication(() -> {
+                if (leaseLocked.getCount() != 0) {
+                    // Health is locked. Make the reader reach that lock before reconciliation
+                    // needs to update the same connector the reader is about to return.
+                    leaseLocked.countDown();
+                    awaitDerbyLeaseReader();
+                }
+                return Map.of(CHANNEL, Map.of(0, disconnect));
+            });
+            assertTrue(NodeLeaseRepository.refreshObservationHealth(health, "node-a", 90, () -> true, observations));
+            var row = inventory.get(5, TimeUnit.SECONDS);
+            assertEquals(health, row.get("lease_name"));
+            assertEquals(Json.write(disconnect), row.get("pending_status"));
+        } finally {
+            reader.shutdownNow();
+            assertTrue(reader.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
+    private void awaitDerbyLeaseReader() {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        try (Connection connection = DriverManager.getConnection(url); Statement sql = connection.createStatement()) {
+            while (System.nanoTime() < deadline) {
+                try (ResultSet locks = sql.executeQuery("SELECT tablename, state FROM syscs_diag.lock_table "
+                        + "WHERE tablename IN ('SENTINEL_NODE_LEASE', 'SENTINEL_CHANNEL_PRESENCE') AND mode = 'S'")) {
+                    boolean waiting = false;
+                    while (locks.next()) {
+                        assertNotEquals("SENTINEL_CHANNEL_PRESENCE", locks.getString(1),
+                                "Holding inventory while waiting for health deadlocks with reconciliation");
+                        waiting |= "WAIT".equals(locks.getString(2));
+                    }
+                    if (waiting) return;
+                }
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(10));
+            }
+            fail("Inventory read never waited for the health lease");
+        } catch (SQLException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    @Test
+    void canceledHealthRenewalRollsBackLatePendingSummaryWithLease() {
+        assertTrue(NodeLeaseRepository.refreshNodePresence("sentinel-presence-a", "node-a", 90,
+                Map.of(CHANNEL, new NodeLeaseRepository.ChannelDeployment(Set.of(0), Instant.EPOCH)), () -> true));
+        var disconnect = new NodeLeaseRepository.PendingConnectorStatus(
+                new NodeLeaseRepository.ConnectorStatusOnset("DISCONNECTED", Instant.EPOCH), null);
+        var current = new java.util.concurrent.atomic.AtomicBoolean(true);
+        var observations = new NodeLeaseRepository.PendingPublication(() -> {
+            current.set(false);
+            return Map.of(CHANNEL, Map.of(0, disconnect));
+        });
+        assertFalse(NodeLeaseRepository.refreshObservationHealth("sentinel-observation-a", "node-a", 90,
+                current::get, observations));
+        var deployment = NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get("node-a");
+        assertFalse(deployment.observationHealthy());
+        assertNull(deployment.pendingStatus());
     }
 
     @Test
