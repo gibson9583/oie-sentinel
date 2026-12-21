@@ -529,15 +529,28 @@
 
     <!-- ========== CONNECTOR_STATUS_EVENT (table sentinel_connector_status_event) ========== -->
 
-    <insert id="insertConnectorStatusEvent" parameterType="map">
+    <insert id="insertConnectorStatusEvent" parameterType="map" useGeneratedKeys="true" keyProperty="id">
         INSERT INTO sentinel_connector_status_event
-            (channel_id, metadata_id, node_id, previous_state, new_state, changed_time, deployment_time)
+            (channel_id, metadata_id, node_id, previous_state, new_state, changed_time, deployment_time, write_confirmation)
         VALUES
-            (#{channel_id}, #{metadata_id,jdbcType=INTEGER}, #{node_id}, #{previous_state}, #{new_state}, #{changed_time}, #{deployment_time,jdbcType=TIMESTAMP})
+            (#{channel_id}, #{metadata_id,jdbcType=INTEGER}, #{node_id}, #{previous_state}, #{new_state}, #{changed_time}, #{deployment_time,jdbcType=TIMESTAMP}, #{writeConfirmation,jdbcType=VARCHAR})
     </insert>
 
+    <update id="confirmConnectorStatusEvent" parameterType="map">
+        UPDATE sentinel_connector_status_event
+        SET write_confirmation = #{confirmation,jdbcType=VARCHAR}
+        WHERE write_confirmation = #{token,jdbcType=VARCHAR}
+        <choose>
+            <when test="id != null">AND id = #{id}</when>
+            <otherwise>
+                AND channel_id = #{channelId} AND node_id = #{nodeId}
+                AND metadata_id = #{metadataId,jdbcType=INTEGER}
+            </otherwise>
+        </choose>
+    </update>
+
     <select id="listLatestConnectorStatusEvents" parameterType="map" resultType="map">
-        SELECT e.id, e.channel_id, e.metadata_id, e.node_id, e.previous_state, e.new_state, e.changed_time, e.deployment_time
+        SELECT e.id, e.channel_id, e.metadata_id, e.node_id, e.previous_state, e.new_state, e.changed_time, e.deployment_time, e.write_confirmation
         FROM sentinel_connector_status_event e
         WHERE e.channel_id = #{channelId}
           AND NOT EXISTS (

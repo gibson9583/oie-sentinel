@@ -32,6 +32,12 @@ public class ConnectorStatusEvent {
     private String newState;
     private Instant changedTime;
     private Instant deploymentTime;
+    private transient String writeConfirmation;
+
+    /** Internal persistence evidence. Accessors are omitted from the serialized model. */
+    public String writeConfirmation() { return writeConfirmation; }
+
+    public void writeConfirmation(String confirmation) { writeConfirmation = confirmation; }
 
     /** Runtime deployment timestamp observed by the listener; absent on historical rows. */
     public Instant getDeploymentTime() { return deploymentTime; }

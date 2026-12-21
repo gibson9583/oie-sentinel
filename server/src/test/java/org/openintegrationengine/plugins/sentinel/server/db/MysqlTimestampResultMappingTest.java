@@ -73,6 +73,9 @@ class MysqlTimestampResultMappingTest {
     private static final Shape CONNECTOR = new Shape(
             "id channel_id metadata_id node_id previous_state new_state changed_time deployment_time",
             "changed_time deployment_time", "deployment_time", true);
+    private static final Shape LATEST_CONNECTORS = new Shape(
+            CONNECTOR.columns() + " write_confirmation", CONNECTOR.timestamps(),
+            CONNECTOR.nullable() + " write_confirmation", CONNECTOR.bigId());
     private static final Shape PRESENCE = new Shape("metadata_id node_id deployed_time pending_status lease_name", "deployed_time", "lease_name", false);
     private static final Shape MATCH = new Shape("id node_id monitor_id channel_id sample_time match_count samples_json complete",
             "sample_time", "", true);
@@ -91,7 +94,8 @@ class MysqlTimestampResultMappingTest {
         add(queries, DISPATCH, "listActionDispatchLogsForEvent", "listActionDispatchLogsInRange");
         add(queries, WINDOW, "getMaintenanceWindow", "listMaintenanceWindows", "listEnabledMaintenanceWindows");
         add(queries, LEASE, "getNodeLease");
-        add(queries, CONNECTOR, "getLatestConnectorStatusEvent", "listLatestConnectorStatusEvents", "listConnectorStatusEvents");
+        add(queries, CONNECTOR, "getLatestConnectorStatusEvent", "listConnectorStatusEvents");
+        add(queries, LATEST_CONNECTORS, "listLatestConnectorStatusEvents");
         add(queries, PRESENCE, "listActiveConnectorNodes");
         add(queries, MATCH, "listRecentMatchSamples");
         add(queries, MATCH_COUNT, "listMatchSampleCounts");
@@ -107,7 +111,7 @@ class MysqlTimestampResultMappingTest {
                 .map(nulls -> Arguments.of(query, nulls)));
     }
 
-    @ParameterizedTest(name = "{0}, nullable timestamps cleared={1}")
+    @ParameterizedTest(name = "{0}, nullable columns cleared={1}")
     @MethodSource("rows")
     void mapsEveryTimestampAndPreservesOtherColumns(Query query, boolean nulls) throws Exception {
         Configuration configuration = mapper();

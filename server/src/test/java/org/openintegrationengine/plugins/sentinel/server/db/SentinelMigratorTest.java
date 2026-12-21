@@ -26,7 +26,7 @@ class SentinelMigratorTest {
 
     @Test
     void latestSchemaIncludesConnectorPendingStatus() {
-        assertEquals(16, SentinelMigrator.LATEST_VERSION);
+        assertEquals(17, SentinelMigrator.LATEST_VERSION);
     }
 
     @ParameterizedTest

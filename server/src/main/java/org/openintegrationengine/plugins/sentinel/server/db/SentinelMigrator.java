@@ -116,6 +116,7 @@ import org.slf4j.LoggerFactory;
  *       total. Adds the per-writer row index for delayed-count reads.</li>
  *   <li><b>16</b>: Pending connector status in each node's presence snapshot.
  *       Adds nullable {@code pending_status} to {@code sentinel_channel_presence}.</li>
+ *   <li><b>17</b>: Adds nullable {@code write_confirmation} to connector transitions.</li>
  * </ul>
  * <p>Versions 7 to 12 shipped together in 1.1.1, after released schema v6, and
  * 13 shipped in 1.2.0.
@@ -136,7 +137,7 @@ public class SentinelMigrator extends Migrator {
     public static final String PLUGIN_NAME = "OIE Sentinel";
 
     /** Bump when adding a new {@code applyVN} step. */
-    public static final int LATEST_VERSION = 16;
+    public static final int LATEST_VERSION = 17;
 
     /**
      * CONFIGURATION property key holding the applied schema version. Public
@@ -235,6 +236,9 @@ public class SentinelMigrator extends Migrator {
         if (current < 16 && targetVersion >= 16) {
             applyV16();
         }
+        if (current < 17 && targetVersion >= 17) {
+            applyV17();
+        }
         writeSchemaVersion(targetVersion);
         log.info("Sentinel schema at version {}", targetVersion);
     }
@@ -253,7 +257,7 @@ public class SentinelMigrator extends Migrator {
      *         10 = problem outbox and legacy backfill complete, 11 = deployed-channel inventory present,
      *         12 = connector observation deployment identity present, 13 = dispatch-time index present,
      *         14 = match counts, subjects and alert kinds complete, 15 = per-second match counts present,
-     *         16 = connector pending status present)
+     *         16 = connector pending status present, 17 = transition confirmation present)
      */
     private int detectAndAlignSchemaVersion() throws MigrationException {
         int detected = detectFromState();
@@ -344,7 +348,10 @@ public class SentinelMigrator extends Migrator {
                                         "monitor_id, node_id, id")) {
                             return 14;
                         }
-                        return columnExists("sentinel_channel_presence", "pending_status") ? 16 : 15;
+                        if (!columnExists("sentinel_channel_presence", "pending_status")) {
+                            return 15;
+                        }
+                        return columnExists("sentinel_connector_status_event", "write_confirmation") ? 17 : 16;
                     }
                     return 8;
                 }
@@ -527,6 +534,16 @@ public class SentinelMigrator extends Migrator {
             default -> "VARCHAR(1024)";
         };
         addColumnIfAbsent("sentinel_channel_presence", "pending_status", varchar);
+    }
+
+    private void applyV17() throws MigrationException {
+        log.info("Applying Sentinel schema v17 (connector transition confirmation)");
+        String varchar = switch (getDatabaseType().toLowerCase(Locale.ROOT)) {
+            case "oracle" -> "VARCHAR2(256)";
+            case "sqlserver" -> "VARCHAR(256) NULL";
+            default -> "VARCHAR(256)";
+        };
+        addColumnIfAbsent("sentinel_connector_status_event", "write_confirmation", varchar);
     }
 
     /**

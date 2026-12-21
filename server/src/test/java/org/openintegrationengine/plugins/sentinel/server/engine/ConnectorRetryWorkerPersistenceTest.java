@@ -13,7 +13,9 @@ import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 
+import com.mirth.connect.donkey.model.event.ConnectionStatusEventType;
 import com.mirth.connect.donkey.server.channel.Channel;
+import com.mirth.connect.donkey.server.event.ConnectorCountEvent;
 import com.mirth.connect.server.controllers.*;
 import com.mirth.connect.server.util.SqlConfig;
 import org.apache.ibatis.builder.xml.XMLMapperBuilder;
@@ -119,6 +121,11 @@ class ConnectorRetryWorkerPersistenceTest {
                 (Map<Object, PendingConnectorObservations.PendingObservation>)
                 field(PendingConnectorObservations.class, "pending").get(null);
         pending.entrySet().removeIf(entry -> CHANNEL.equals(entry.getValue().row().getChannelId()));
+        @SuppressWarnings("unchecked")
+        Map<Object, PendingConnectorObservations.WriteConfirmation> confirmations =
+                (Map<Object, PendingConnectorObservations.WriteConfirmation>)
+                field(PendingConnectorObservations.class, "confirmations").get(null);
+        confirmations.entrySet().removeIf(entry -> CHANNEL.equals(entry.getValue().row().getChannelId()));
         assertFalse(PendingConnectorObservations.isPending(CHANNEL, 0));
         CollectorState.getInstance().forgetChannel(CHANNEL);
         if (url != null) System.out.println("Final isolated blocked-retry rows before database drop: " + snapshot());
@@ -585,6 +592,62 @@ class ConnectorRetryWorkerPersistenceTest {
     }
 
     @Test
+    void peerCannotMixPriorPresenceWithLateRecoveryCommit() throws Exception {
+        Long incident = openIncident(false);
+        String node = SentinelLeadership.nodeId();
+        SentinelConnectorStatusListener listener = new SentinelConnectorStatusListener();
+        try {
+            listener.processEvent(new ConnectorCountEvent(CHANNEL, 0, "TCP",
+                    ConnectionStatusEventType.IDLE, "", (Boolean) null));
+            createBlockedWorker();
+            field(PendingConnectorObservations.class, "retryExecutor").set(null, ownedWorker);
+            PendingConnectorObservations.requestFlush(generation(), false);
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+
+            AtomicBoolean published = new AtomicBoolean();
+            try (var leases = mockStatic(NodeLeaseRepository.class, CALLS_REAL_METHODS)) {
+                leases.when(() -> NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL)).thenAnswer(call -> {
+                    Object snapshot = call.callRealMethod();
+                    if (published.compareAndSet(false, true)) {
+                        // Complete the recovery before admitting the disconnect. The
+                        // row's confirmation alone cannot know about this later callback.
+                        release.countDown();
+                        ownedWorker.submit(() -> { }).get(3, TimeUnit.SECONDS);
+                        var recovery = ConnectorStatusRepository.listLatestConnectorStatusEvents(CHANNEL).get(0);
+                        assertEquals("IDLE", recovery.getNewState());
+                        assertEquals("null", recovery.writeConfirmation());
+                        listener.processEvent(new ConnectorCountEvent(CHANNEL, 0, "TCP",
+                                ConnectionStatusEventType.DISCONNECTED, "", false));
+                        Field retryInFlight = field(PendingConnectorObservations.class, "retryInFlight");
+                        retryInFlight.setBoolean(null, true);
+                        try {
+                            SentinelLeadership.heartbeat(generation());
+                        } finally {
+                            retryInFlight.setBoolean(null, false);
+                        }
+                        var deployment = NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get(node);
+                        assertTrue(deployment.observationHealthy());
+                        assertTrue(deployment.pendingStatus().contains("DISCONNECTED"));
+                        assertEquals("IDLE", ConnectorStatusRepository.getLatestConnectorStatusEvent(CHANNEL, 0).getNewState());
+                        assertEquals("DISCONNECTED", PendingConnectorObservations.pendingState(CHANNEL, 0).state());
+                    }
+                    return snapshot;
+                });
+                evaluateAsPeer(Instant.now());
+            }
+            assertTrue(published.get());
+            TriggerState retained = TriggerStateRepository.getTriggerState(monitor.getId(), CHANNEL, 0);
+            assertEquals(TriggerStatus.INSUFFICIENT_DATA, retained.getState());
+            assertEquals(incident, retained.getOpenAlertEventId());
+            assertEquals(AlertStatus.PROBLEM, AlertEventRepository.getAlertEvent(incident).getStatus());
+            dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), never());
+        } finally {
+            listener.shutdown();
+            release.countDown();
+        }
+    }
+
+    @Test
     void peerAllowsBriefAlertableStatesOnRecoveredConnectorWhileAnotherConnectorIsPending() throws Exception {
         when(engine.getDeployedChannel(CHANNEL).getMetaDataIds()).thenReturn(List.of(0, 1));
         Long incident = openIdleIncident();
@@ -612,10 +675,97 @@ class ConnectorRetryWorkerPersistenceTest {
     }
 
     private void evaluateAsPeer() {
+        evaluateAsPeer(now);
+    }
+
+    private void evaluateAsPeer(Instant evaluationTime) {
         try (var peer = mockStatic(SentinelLeadership.class, CALLS_REAL_METHODS)) {
             peer.when(SentinelLeadership::nodeId).thenReturn("retry-test-peer");
-            TriggerEvaluatorJob.evaluateMonitor(monitor, now);
+            TriggerEvaluatorJob.evaluateMonitor(monitor, evaluationTime);
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DISCONNECTED,false,false", "DISCONNECTED,true,true", "RECEIVING,false,true", "RECEIVING,true,false"})
+    void peerRetainsIncidentWhenDisconnectSupersedesRecoveryAfterHeartbeat(String previousState,
+            boolean failDisconnect, boolean beginCommit) throws Exception {
+        Long incident = openIncident(false);
+        String node = SentinelLeadership.nodeId();
+        PendingConnectorObservations.observe(row(node, previousState, 30), () -> true);
+        PendingConnectorObservations.flush();
+        SentinelConnectorStatusListener listener = new SentinelConnectorStatusListener();
+        try {
+            listener.processEvent(new ConnectorCountEvent(CHANNEL, 0, "TCP",
+                    ConnectionStatusEventType.IDLE, "", (Boolean) null));
+            createBlockedWorker(beginCommit);
+            field(PendingConnectorObservations.class, "retryExecutor").set(null, ownedWorker);
+            PendingConnectorObservations.requestFlush(generation(), false);
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            SentinelLeadership.heartbeat(generation());
+            var deployment = NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get(node);
+            assertTrue(deployment.observationHealthy());
+            assertTrue(deployment.pendingStatus().contains("IDLE"));
+            listener.processEvent(new ConnectorCountEvent(CHANNEL, 0, "TCP",
+                    ConnectionStatusEventType.DISCONNECTED, "", false));
+        } finally {
+            listener.shutdown();
+            release.countDown();
+        }
+        ownedWorker.submit(() -> { }).get(3, TimeUnit.SECONDS);
+        if (failDisconnect) {
+            try (var failed = mockStatic(ConnectorStatusRepository.class)) {
+                failed.when(() -> ConnectorStatusRepository.insertConnectorStatusEvent(any()))
+                        .thenThrow(new IllegalStateException("disconnect write unavailable"));
+                PendingConnectorObservations.flush();
+            }
+            assertTrue(PendingConnectorObservations.pendingState(CHANNEL, 0).unhealthy());
+        }
+        var durable = ConnectorStatusRepository.getLatestConnectorStatusEvent(CHANNEL, 0);
+        assertEquals("IDLE", durable.getNewState());
+        assertEquals(previousState, durable.getPreviousState());
+        assertEquals("DISCONNECTED", PendingConnectorObservations.pendingState(CHANNEL, 0).state());
+
+        evaluateAsPeer(Instant.now());
+        TriggerState retained = TriggerStateRepository.getTriggerState(monitor.getId(), CHANNEL, 0);
+        assertEquals(TriggerStatus.INSUFFICIENT_DATA, retained.getState());
+        assertEquals(incident, retained.getOpenAlertEventId());
+        assertEquals(AlertStatus.PROBLEM, AlertEventRepository.getAlertEvent(incident).getStatus());
+        dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), never());
+
+        PendingConnectorObservations.flush();
+        assertEquals("DISCONNECTED", ConnectorStatusRepository.getLatestConnectorStatusEvent(CHANNEL, 0).getNewState());
+        ConnectorStatusEvent recovery = row(node, "CONNECTED", 0);
+        recovery.setChangedTime(Instant.now());
+        PendingConnectorObservations.observe(recovery, () -> true);
+        PendingConnectorObservations.flush();
+        SentinelLeadership.heartbeat(generation());
+        evaluateAsPeer(Instant.now());
+        assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(incident).getStatus());
+        dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), times(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 101})
+    void peerAllowsEarlierDurableIdleDuringAdjacentSafeTraffic(int offsetMillis) throws Exception {
+        Long incident = openIncident(false);
+        String node = SentinelLeadership.nodeId();
+        Instant onset = now.minusSeconds(2).truncatedTo(ChronoUnit.SECONDS).plusMillis(offsetMillis);
+        ConnectorStatusEvent idle = row(node, "IDLE", 0);
+        idle.setChangedTime(onset);
+        PendingConnectorObservations.observe(idle, () -> true);
+        PendingConnectorObservations.flush();
+        ConnectorStatusEvent receiving = row(node, "RECEIVING", 0);
+        receiving.setChangedTime(onset.plusMillis(125));
+        PendingConnectorObservations.observe(receiving, () -> true);
+        ConnectorStatusEvent nextIdle = row(node, "IDLE", 0);
+        nextIdle.setChangedTime(onset.plusMillis(250));
+        startBlockedHeartbeatWrite(nextIdle);
+        SentinelLeadership.heartbeat(generation());
+
+        assertEquals(onset, ConnectorStatusRepository.getLatestConnectorStatusEvent(CHANNEL, 0).getChangedTime());
+        evaluateAsPeer();
+        assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(incident).getStatus());
+        dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), times(1));
     }
 
     private void assertPeerRetainsIncident(Long incident) {
@@ -963,6 +1113,10 @@ class ConnectorRetryWorkerPersistenceTest {
     }
 
     private void createBlockedWorker() {
+        createBlockedWorker(false);
+    }
+
+    private void createBlockedWorker(boolean pauseBeforeCommit) {
         ownedWorker = Executors.newSingleThreadExecutor(task -> new Thread(() -> {
             try (MockedStatic<ControllerFactory> controllers = mockStatic(ControllerFactory.class);
                     MockedStatic<SqlConfig> sqlConfig = mockStatic(SqlConfig.class);
@@ -970,13 +1124,22 @@ class ConnectorRetryWorkerPersistenceTest {
                 controllers.when(ControllerFactory::getFactory).thenReturn(factory);
                 sqlConfig.when(SqlConfig::getInstance).thenReturn(sql);
                 repository.when(() -> ConnectorStatusRepository.insertConnectorStatusEvent(any())).thenAnswer(invocation -> {
-                    attempts.incrementAndGet(); entered.countDown();
-                    boolean released = false;
-                    while (!released) {
-                        try { release.await(); released = true; }
-                        catch (InterruptedException ignored) { /* model a JDBC call that ignores interruption */ }
+                    attempts.incrementAndGet();
+                    if (pauseBeforeCommit) sessions.startManagedSession(false);
+                    try {
+                        if (pauseBeforeCommit) invocation.callRealMethod();
+                        entered.countDown();
+                        boolean released = false;
+                        while (!released) {
+                            try { release.await(); released = true; }
+                            catch (InterruptedException ignored) { /* model a JDBC call that ignores interruption */ }
+                        }
+                        if (!pauseBeforeCommit) return invocation.callRealMethod();
+                        sessions.commit();
+                        return null;
+                    } finally {
+                        if (pauseBeforeCommit) sessions.close();
                     }
-                    return invocation.callRealMethod();
                 });
                 task.run();
             } catch (Throwable failure) { workerFailure.set(failure); }
@@ -1019,5 +1182,102 @@ class ConnectorRetryWorkerPersistenceTest {
     }
     private static Field field(Class<?> type, String name) throws Exception {
         Field result = type.getDeclaredField(name); result.setAccessible(true); return result;
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {10, 101})
+    void samePhaseSafeTrafficMustEventuallyResolve(int millis) throws Exception {
+        String owner = SentinelLeadership.nodeId();
+        Instant start = now.minusSeconds(250).truncatedTo(ChronoUnit.SECONDS).plusMillis(millis);
+        ConnectorStatusRepository.insertConnectorStatusEvent(row(owner, "DISCONNECTED", 270));
+        SentinelLeadership.heartbeat(generation());
+        TriggerEvaluatorJob.evaluateMonitor(monitor, start.minusSeconds(3));
+        Long incident = TriggerStateRepository.getTriggerState(monitor.getId(), CHANNEL, 0).getOpenAlertEventId();
+        assertNotNull(incident);
+        dispatch.reset();
+        createBlockedWorker();
+        field(PendingConnectorObservations.class, "retryExecutor").set(null, ownedWorker);
+        release.countDown();
+        for (int beat = 0; beat < 8; beat++) {
+            Instant heartbeat = start.plusSeconds(30L * beat);
+            for (int i = beat == 0 ? 6 : 119; i >= 0; i--) {
+                ConnectorStatusEvent receiving = row(owner, "RECEIVING", 0);
+                receiving.setChangedTime(heartbeat.minusMillis(50 + i * 250));
+                PendingConnectorObservations.observe(receiving, () -> true);
+                ConnectorStatusEvent idle = row(owner, "IDLE", 0);
+                idle.setChangedTime(heartbeat.minusMillis(10 + i * 250));
+                PendingConnectorObservations.observe(idle, () -> true);
+                if (i != 0) PendingConnectorObservations.flush();
+            }
+            SentinelLeadership.heartbeat(generation());
+            ownedWorker.submit(() -> {}).get(3, TimeUnit.SECONDS);
+            assertFalse(PendingConnectorObservations.isPending(CHANNEL, 0));
+            var published = NodeLeaseRepository.listActiveConnectorDeployments(CHANNEL).get(0).get(owner);
+            assertTrue(published.observationHealthy());
+            var durable = ConnectorStatusRepository.getLatestConnectorStatusEvent(CHANNEL, 0);
+            assertEquals("IDLE", durable.getNewState());
+            if (beat % 2 == 0) {
+                evaluateAsPeer(heartbeat.plusMillis(70));
+            }
+        }
+        assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(incident).getStatus());
+        dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), times(1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void peerDoesNotOpenIncidentWhenReconnectSupersedesDisconnect(boolean publishPending) throws Exception {
+        String node = SentinelLeadership.nodeId();
+        ConnectorStatusRepository.insertConnectorStatusEvent(row(node, "CONNECTED", 60));
+        SentinelLeadership.heartbeat(generation());
+        TriggerEvaluatorJob.evaluateMonitor(monitor, now);
+        dispatch.reset();
+        startBlockedHeartbeatWrite(row(node, "DISCONNECTED", 20));
+        if (publishPending) SentinelLeadership.heartbeat(generation());
+        PendingConnectorObservations.observe(row(node, "CONNECTED", 10), () -> true);
+        release.countDown();
+        ownedWorker.submit(() -> { }).get(3, TimeUnit.SECONDS);
+        assertEquals("DISCONNECTED", ConnectorStatusRepository.getLatestConnectorStatusEvent(CHANNEL, 0).getNewState());
+        assertEquals("CONNECTED", PendingConnectorObservations.pendingState(CHANNEL, 0).state());
+
+        evaluateAsPeer();
+        TriggerState retained = TriggerStateRepository.getTriggerState(monitor.getId(), CHANNEL, 0);
+        assertEquals(TriggerStatus.INSUFFICIENT_DATA, retained.getState());
+        assertNull(retained.getOpenAlertEventId());
+        dispatch.verify(() -> ActionDispatcher.onAlertOpened(any(), any()), never());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void confirmationFailureLeavesLocalRecoveryAvailableAndRetriesWithoutDuplicateRow(boolean omitGeneratedId) {
+        Long incident = openIncident(false);
+        PendingConnectorObservations.observe(row(SentinelLeadership.nodeId(), "IDLE", 30), () -> true);
+        try (var repository = mockStatic(ConnectorStatusRepository.class, CALLS_REAL_METHODS)) {
+            if (omitGeneratedId) {
+                repository.when(() -> ConnectorStatusRepository.insertConnectorStatusEvent(any())).thenAnswer(call -> {
+                    call.callRealMethod();
+                    call.<ConnectorStatusEvent>getArgument(0).setId(null);
+                    return null;
+                });
+            }
+            repository.when(() -> ConnectorStatusRepository.confirmConnectorStatusEvent(any(), any()))
+                    .thenThrow(new IllegalStateException("confirmation unavailable"));
+            PendingConnectorObservations.flush();
+        }
+        assertFalse(PendingConnectorObservations.isPending(CHANNEL, 0));
+        var event = ConnectorStatusRepository.listLatestConnectorStatusEvents(CHANNEL).get(0);
+        assertEquals("IDLE", event.getNewState());
+        assertTrue(ConnectorStatusRepository.isUnconfirmed(event.writeConfirmation()));
+        assertEquals(EvaluationOutcome.Result.OK,
+                ConnectionStatusEvaluator.evaluate(monitor, CHANNEL, now).get(0).outcome.getResult());
+        assertPeerRetainsIncident(incident);
+
+        PendingConnectorObservations.flush();
+        var recovered = ConnectorStatusRepository.listLatestConnectorStatusEvents(CHANNEL).get(0);
+        assertEquals(event.getId(), recovered.getId());
+        assertFalse(ConnectorStatusRepository.isUnconfirmed(recovered.writeConfirmation()));
+        evaluateAsPeer();
+        assertEquals(AlertStatus.RESOLVED, AlertEventRepository.getAlertEvent(incident).getStatus());
+        dispatch.verify(() -> ActionDispatcher.onAlertResolved(any(), any()), times(1));
     }
 }

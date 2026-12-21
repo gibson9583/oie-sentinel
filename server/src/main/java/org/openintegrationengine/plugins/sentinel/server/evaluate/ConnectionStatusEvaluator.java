@@ -35,6 +35,7 @@ import org.openintegrationengine.plugins.sentinel.server.engine.PendingConnector
 import org.openintegrationengine.plugins.sentinel.server.engine.SentinelLeadership;
 import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository;
 import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.ConnectorDeployment;
+import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.ConnectorStatusOnset;
 import org.openintegrationengine.plugins.sentinel.server.db.NodeLeaseRepository.PendingConnectorStatus;
 import org.openintegrationengine.plugins.sentinel.server.evaluate.EvaluationOutcome.Result;
 import org.openintegrationengine.plugins.sentinel.server.util.Json;
@@ -128,6 +129,9 @@ public final class ConnectionStatusEvaluator {
 
     private static final Logger log = LoggerFactory.getLogger(ConnectionStatusEvaluator.class);
     private static final ObjectReader pendingStatusReader = Json.mapper().readerFor(PendingConnectorStatus.class)
+            .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
+    private static final ObjectReader writeConfirmationReader = Json.mapper().readerFor(ConnectorStatusOnset.class)
             .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
             .with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION);
 
@@ -227,6 +231,8 @@ public final class ConnectionStatusEvaluator {
         }
         JsonNode config = parseConfig(monitor.getConfigJson());
         BreachCondition condition = breachCondition(config, now);
+        String localNodeId = SentinelLeadership.nodeId();
+        Map<Integer, Map<String, ConnectorDeployment>> peerRecheck = null;
         List<ConnectorStatusEvent> current = new ArrayList<>();
         try (var statusRead = PendingConnectorObservations.beginStatusRead(channelId, condition::pendingResult)) {
             List<ConnectorStatusEvent> persisted =
@@ -247,15 +253,26 @@ public final class ConnectionStatusEvaluator {
                 }
                 Result durable = condition.breaches(event.getNewState(), condition.durationSeconds(observedAt))
                         ? Result.BREACH : Result.OK;
-                if (nodeId.equals(SentinelLeadership.nodeId())) {
+                if (nodeId.equals(localNodeId)) {
                     var pending = PendingConnectorObservations.pendingState(channelId, event.getMetadataId());
                     if (!statusRead.canUse(event, durable) || (pending != null && (pending.unhealthy()
                             || !pending.deploymentTime().equals(event.getDeploymentTime())
                             || condition.pendingResult(pending.state(), pending.changedTime()) != durable))) {
                         continue;
                     }
-                } else if (!canUsePeerReading(deployment, observedAt, durable, condition)) {
-                    continue;
+                } else {
+                    if (!canUseConfirmedWrite(event, durable, condition)) continue;
+                    if (!canUsePeerReading(deployment, event, durable, condition)) continue;
+                    // A heartbeat may have published different evidence while the
+                    // durable rows were read. Require both snapshots to agree with
+                    // the verdict, sharing one recheck across all peers and connectors.
+                    if (peerRecheck == null) peerRecheck = NodeLeaseRepository.listActiveConnectorDeployments(channelId);
+                    ConnectorDeployment rechecked = peerRecheck.getOrDefault(event.getMetadataId(), Map.of()).get(nodeId);
+                    if (!deployment.equals(rechecked) && (rechecked == null || !rechecked.observationHealthy()
+                            || !deployment.deployedTime().equals(rechecked.deployedTime())
+                            || !canUsePeerReading(rechecked, event, durable, condition))) {
+                        continue;
+                    }
                 }
                 current.add(event);
             }
@@ -289,14 +306,28 @@ public final class ConnectionStatusEvaluator {
         return new ChannelEvaluation(evaluateStates(config, condition, current), connectorNodes.keySet());
     }
 
-    private static boolean canUsePeerReading(ConnectorDeployment deployment, Instant durableOnset,
+    private static boolean canUseConfirmedWrite(ConnectorStatusEvent event, Result durable, BreachCondition condition) {
+        String confirmation = event.writeConfirmation();
+        if (confirmation == null) return true; // Rows written before transition confirmation.
+        if (ConnectorStatusRepository.isUnconfirmed(confirmation)) return false;
+        try {
+            ConnectorStatusOnset replacement = writeConfirmationReader.readValue(confirmation);
+            return replacement == null || (!replacement.changedTime().isBefore(event.getDeploymentTime())
+                    && condition.pendingResult(replacement.state(), replacement.changedTime()) == durable);
+        } catch (IOException invalidConfirmation) {
+            log.debug("Invalid connector write confirmation", invalidConfirmation);
+            return false;
+        }
+    }
+
+    private static boolean canUsePeerReading(ConnectorDeployment deployment, ConnectorStatusEvent event,
             Result durable, BreachCondition condition) {
         if (deployment.pendingStatus() == null) return true;
         try {
             PendingConnectorStatus summary = pendingStatusReader.readValue(deployment.pendingStatus());
             if (summary == null) return false;
             // Require strict ordering even when changed_time rounds up to whole seconds.
-            Instant earliestDurableOnset = durableOnset.minusSeconds(1);
+            Instant earliestDurableOnset = event.getChangedTime().minusSeconds(1);
             return summary.onsets().allMatch(observation -> {
                 if (observation.changedTime().isBefore(deployment.deployedTime())) return false;
                 Instant through = summary.overlapping() == null ? observation.changedTime() : summary.through();

@@ -414,6 +414,9 @@ final class DatabaseMatrixSupport {
         assertTrue(columnExists(connection, "sentinel_connector_status_event", "deployment_time"), vendor + " missing observation deployment identity");
         assertEquals(DatabaseMetaData.columnNullable, nullability(connection, "sentinel_channel_presence", "pending_status"),
                 vendor + " must accept presence without a pending connector status");
+        assertEquals(DatabaseMetaData.columnNullable,
+                nullability(connection, "sentinel_connector_status_event", "write_confirmation"),
+                vendor + " must retain status written before transition confirmation");
         assertTrue(indexExists(connection, "sentinel_connector_status_event", "idx_sentinel_conn_node_id"), vendor + " missing connector index");
         assertTrue(indexExists(connection, "sentinel_alert_event", "idx_sentinel_alert_problem"), vendor + " missing problem outbox index");
         assertTrue(indexExists(connection, "sentinel_alert_event", "idx_sentinel_alert_resolution"), vendor + " missing resolution outbox index");

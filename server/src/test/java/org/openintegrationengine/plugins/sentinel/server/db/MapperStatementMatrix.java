@@ -730,11 +730,21 @@ final class MapperStatementMatrix {
                 observation.put("channel_id", channelA);
                 observation.put("node_id", "inventory-a");
                 observation.put("metadata_id", 0);
+                observation.put("writeConfirmation", "pending:matrix");
                 session.insert("Sentinel.insertConnectorStatusEvent", observation);
                 List<Map<String, Object>> events = session.selectList("Sentinel.listLatestConnectorStatusEvents",
                         Map.of("channelId", channelA));
                 assertEquals(1, events.size());
                 assertEquals(deployed, events.get(0).get("deployment_time"), database.vendor() + " lost observation deployment identity");
+                assertEquals("pending:matrix", events.get(0).get("write_confirmation"), database.vendor());
+                assertEquals(((Number) events.get(0).get("id")).longValue(),
+                        ((Number) observation.get("id")).longValue(), database.vendor());
+                Map<String, Object> confirmation = Map.of("id", observation.get("id"), "token", "pending:matrix",
+                        "confirmation", "null");
+                assertEquals(1, session.update("Sentinel.confirmConnectorStatusEvent", confirmation), database.vendor());
+                assertEquals(0, session.update("Sentinel.confirmConnectorStatusEvent", confirmation), database.vendor());
+                events = session.selectList("Sentinel.listLatestConnectorStatusEvents", Map.of("channelId", channelA));
+                assertEquals("null", events.get(0).get("write_confirmation"), database.vendor());
                 MatrixEvidenceSupport.observation(database.vendor(), "deployed-connector-observation", events);
 
                 session.update("Sentinel.releaseNodeLease", Map.of("leaseName", "sentinel-presence-inventory-b",
